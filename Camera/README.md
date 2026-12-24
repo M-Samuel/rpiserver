@@ -76,6 +76,7 @@ alerts also need the two Telegram values.
 | `CAMERA_STORAGE` | `local` | `local` or `s3` |
 | `CAMERA_DIR` | `/mnt/ssd/camera` | Host folder for `local` storage |
 | `CAMERA_S3_BUCKET`, `CAMERA_S3_ACCESS_KEY`, `CAMERA_S3_SECRET_KEY` | none | Required for `s3` storage |
+| `CAMERA_S3_PREFIX` | `camera` | Top folder for the footage, in the bucket or under `CAMERA_DIR`. The S3 policy must cover this folder |
 | `CAMERA_S3_REGION` | `us-east-1` | |
 | `CAMERA_S3_ENDPOINT` | Amazon S3 | Set for other providers (e.g. Backblaze B2) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | none | Alerts are on only when both are set |
@@ -96,7 +97,6 @@ The program itself reads the same settings without the `CAMERA_` prefix
 | Variable | Default | Meaning |
 |---|---|---|
 | `LOCAL_DIR` | `/recordings` | Folder inside the container for `local` storage |
-| `S3_PREFIX` | `camera` | Top folder / key prefix |
 | `S3_PATH_STYLE` | `false` | `true` for MinIO-style endpoints |
 | `MAX_BUFFER_MB` | `100` | Segments held in RAM while storage is unreachable; oldest dropped beyond this |
 | `ONVIF_URL` | `http://<camera>:2020/onvif/service` | Camera's ONVIF event service |
