@@ -584,12 +584,26 @@ async fn main() {
             cooldown: Duration::from_secs_f64(
                 number("NOTIFY_COOLDOWN_SECONDS", 5.0).unwrap_or(5.0).max(0.0),
             ),
+            triggers: if person.is_some() {
+                var("PERSON_TRIGGER_EVENTS")
+                    .unwrap_or_else(|| "IsMotion".into())
+                    .split(',')
+                    .map(|e| e.trim().to_owned())
+                    .filter(|e| !e.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             recheck: person.is_some(),
             debug: var("NOTIFY_DEBUG").is_some(),
             current: Mutex::new(None),
         });
         if var("NOTIFY_TEST").is_some() {
-            detect.request("Camera recorder started (test alert)".into(), false);
+            detect.request(detect::Request {
+                caption: "Camera recorder started (test alert)".into(),
+                person_caption: "Camera recorder started (test alert), person in view".into(),
+                recheck: false,
+            });
         }
         tokio::spawn(listener.clone().run(http.clone(), tg.clone(), detect.clone()));
         events = Some(listener);

@@ -53,6 +53,8 @@ impl Telegram {
 /// An alert waiting for the recorder to attach a picture.
 pub struct Request {
     pub caption: String,
+    /// Caption to use instead when the picture shows a person.
+    pub person_caption: String,
     /// A follow-up look while an event is still active: only worth an alert
     /// if a person has appeared since the last picture.
     pub recheck: bool,
@@ -71,9 +73,14 @@ impl Detect {
         self.request.lock().unwrap().take()
     }
 
-    /// Asks the recorder to handle `caption` with a picture of the next keyframe.
-    pub fn request(&self, caption: String, recheck: bool) {
-        *self.request.lock().unwrap() = Some(Request { caption, recheck });
+    /// Asks the recorder to handle this request with a picture of the next
+    /// keyframe. A silent follow-up look never displaces a pending alert.
+    pub fn request(&self, req: Request) {
+        let mut slot = self.request.lock().unwrap();
+        if req.recheck && slot.as_ref().is_some_and(|pending| !pending.recheck) {
+            return;
+        }
+        *slot = Some(req);
     }
 }
 
@@ -83,7 +90,10 @@ pub struct Listener {
     pub callback: String, // URL of that endpoint as the camera reaches it
     pub user: String,
     pub password: String,
-    pub events: Vec<String>, // names of the boolean event items to alert on, e.g. IsPeople
+    pub events: Vec<String>, // names of the boolean event items to alert on, e.g. IsLineCross
+    /// Events that never alert by themselves but trigger a person check of
+    /// the picture (e.g. IsMotion): the alert goes out only if a person is seen.
+    pub triggers: Vec<String>,
     pub cooldown: Duration,
     pub recheck: bool, // person detection is on: keep looking while an event stays active
     pub debug: bool, // log the raw content of every event
@@ -148,7 +158,9 @@ impl Listener {
                 tag.split(&format!("{key}=\"")).nth(1).and_then(|v| v.split('"').next())
             };
             if let (Some(name), Some(value)) = (attr("Name"), attr("Value")) {
-                if let Some(watched) = self.events.iter().find(|e| e.as_str() == name) {
+                if let Some(watched) =
+                    self.events.iter().chain(&self.triggers).find(|e| e.as_str() == name)
+                {
                     out.push((watched.as_str(), value == "true" || value == "1"));
                 }
             }
@@ -179,6 +191,7 @@ impl Listener {
         telegram: &Arc<Telegram>,
         detect: &Arc<Detect>,
         last_alert: &mut Option<Instant>,
+        last_check: &mut Option<Instant>,
         active: &mut HashSet<String>,
         xml: &str,
     ) {
@@ -190,7 +203,10 @@ impl Listener {
         // including ones we do not alert on, to show what is available.
         for part in xml.split("Name=\"Is").skip(1) {
             let name = format!("Is{}", part.split('"').next().unwrap_or(""));
-            if !self.events.contains(&name) && active.insert(format!("seen:{name}")) {
+            if !self.events.contains(&name)
+                && !self.triggers.contains(&name)
+                && active.insert(format!("seen:{name}"))
+            {
                 log(format!("camera also sends {name} events (not in NOTIFY_EVENTS)"));
             }
         }
@@ -199,7 +215,7 @@ impl Listener {
             if !active.iter().any(|n| !n.starts_with("seen:")) {
                 detect.person_in_view.store(false, Ordering::SeqCst);
             }
-            if !on || last_alert.is_some_and(|t| t.elapsed() < self.cooldown) {
+            if !on {
                 continue;
             }
             let what = match name {
@@ -211,20 +227,31 @@ impl Listener {
                 "IsTPSmartEvent" => "Smart event detected",
                 other => other,
             };
-            if was {
-                // The camera repeats "true" while the event lasts. With person
-                // detection on, look again so someone arriving mid-event is noticed.
-                if self.recheck {
-                    *last_alert = Some(Instant::now());
-                    detect.request(format!("{what} on the camera"), true);
+            let caption = format!("{what} on the camera");
+            let person = "Person detected on the camera".to_owned();
+            let alerting = self.events.iter().any(|e| e == name);
+            if was || !alerting {
+                // Silent look: for trigger-only events, and while any event
+                // lasts (the camera repeats "true"), so that a person arriving
+                // is noticed. Sends an alert only if a person has appeared.
+                if self.recheck && !last_check.is_some_and(|t| t.elapsed() < self.cooldown) {
+                    *last_check = Some(Instant::now());
+                    detect.request(Request { caption, person_caption: person, recheck: true });
                 }
+                continue;
+            }
+            if last_alert.is_some_and(|t| t.elapsed() < self.cooldown) {
                 continue;
             }
             *last_alert = Some(Instant::now());
             log(format!("{what}, preparing alert"));
+            // Motion with a person in view is simply a person alert; other
+            // events keep their name and note the person.
+            let person_caption =
+                if name == "IsMotion" { person } else { format!("{caption}, person in view") };
             // The recorder attaches a picture from the next keyframe; if the
             // stream is down and none comes, send the alert as plain text.
-            detect.request(format!("{what} on the camera"), false);
+            detect.request(Request { caption, person_caption, recheck: false });
             let (detect, telegram, http) = (detect.clone(), telegram.clone(), http.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -264,6 +291,7 @@ impl Listener {
         tokio::spawn(serve(listener, tx));
         log(format!("alerts on, camera will push events to {}", self.callback));
         let mut last_alert = None;
+        let mut last_check = None;
         let mut active: HashSet<String> = HashSet::new();
         loop {
             let addr = match self.subscribe(&http).await {
@@ -279,7 +307,8 @@ impl Listener {
             // Subscriptions expire on the camera after 5 minutes; replace ours every 2.
             let until = tokio::time::Instant::now() + Duration::from_secs(120);
             while let Ok(Some(xml)) = tokio::time::timeout_at(until, rx.recv()).await {
-                self.on_event(&http, &telegram, &detect, &mut last_alert, &mut active, &xml).await;
+                self.on_event(&http, &telegram, &detect, &mut last_alert, &mut last_check, &mut active, &xml)
+                    .await;
             }
             self.unsubscribe(&http).await;
         }
@@ -439,9 +468,9 @@ pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, fo
         if found != Some(true) || was_in_view {
             return;
         }
-        caption = "Person detected on the camera".into();
+        caption = req.person_caption.clone();
     } else if found == Some(true) {
-        caption = "Person detected on the camera".into();
+        caption = req.person_caption.clone();
     } else if found == Some(false) && a.person.as_ref().is_some_and(|p| p.only) {
         log(format!("{}: no person in the picture, not sent{note}", req.caption));
         return;

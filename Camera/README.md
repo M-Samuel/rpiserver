@@ -79,7 +79,8 @@ alerts also need the two Telegram values.
 | `CAMERA_S3_REGION` | `us-east-1` | |
 | `CAMERA_S3_ENDPOINT` | Amazon S3 | Set for other providers (e.g. Backblaze B2) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | none | Alerts are on only when both are set |
-| `CAMERA_NOTIFY_EVENTS` | all six | Comma-separated detections to alert on (see below) |
+| `CAMERA_NOTIFY_EVENTS` | `IsPeople,IsLineCross,IsTamper` | Comma-separated detections that send an alert (see below) |
+| `CAMERA_PERSON_TRIGGER_EVENTS` | `IsMotion` | Detections that send nothing themselves but have the picture checked for a person |
 | `CAMERA_NOTIFY_COOLDOWN_SECONDS` | `5` | Minimum time between alerts; the first is always immediate |
 | `CAMERA_PERSON_DETECTION` | `1` | Check alert pictures for a person; `0` turns it off |
 | `CAMERA_PERSON_THRESHOLD` | `0.35` | Minimum score (0–1) to call it a person |
@@ -130,10 +131,16 @@ Tapo app: locally it only publishes motion and line crossing, even with a
 person in view. So the recorder checks the alert picture itself with a small
 object-detection model (YOLOX-nano, run with `tract`):
 
-- A person in the picture replaces the camera's event name: the one alert says
-  "Person detected on the camera". There is never a second message.
-- While an event stays active, the recorder looks again every
+- Motion (`CAMERA_PERSON_TRIGGER_EVENTS`) sends nothing by itself. It makes the
+  recorder check the picture, and only a person in it produces an alert:
+  "Person detected on the camera".
+- An alerting event keeps its name; with a person in the picture it says so,
+  e.g. "Line crossing detected on the camera, person in view". There is never
+  a second message for the same picture.
+- While any event stays active, the recorder looks again every
   `CAMERA_NOTIFY_COOLDOWN_SECONDS` and alerts if a person has arrived since.
+- With `IsMotion` in `CAMERA_NOTIFY_EVENTS` instead, every motion alerts, and
+  the caption becomes "Person detected" when a person is in the picture.
 - `CAMERA_PERSON_ONLY=1` drops alerts whose picture has no person.
 - The score is logged with every alert, to help tune `CAMERA_PERSON_THRESHOLD`.
 
@@ -151,8 +158,9 @@ link is in the alert straight away but the file only exists once that segment
 is finished and uploaded, up to a minute later. Links expire with the
 retention period, at most 7 days (an AWS limit).
 
-Without a narrower `CAMERA_NOTIFY_EVENTS`, motion and line crossing fire on
-anything that moves (laundry, trees).
+With the defaults you get three kinds of alert: line crossing, tampering and
+person. Plain motion (laundry, trees) is checked and dropped silently; the log
+still shows the score of every alert sent.
 
 ## How the camera delivers events (C310, firmware 1.3.16)
 
