@@ -139,3 +139,40 @@ services:
       - ./ddns/update.sh:/update.sh:ro
     mem_limit: 64m
     cpus: 0.1
+
+  camera-recorder:
+    # Records the Tapo camera 24/7 over RTSP (video + audio, no transcoding). Each segment is
+    # built in RAM, then saved to /mnt/ssd/camera (STORAGE=local) or an S3 bucket (STORAGE=s3).
+    <<: *hardened
+    build: ./Camera
+    image: camera-recorder:local
+    container_name: camera-recorder
+    user: "1000:1000"                  # owner of the recordings on the SSD
+    environment:
+      RTSP_URL: ${CAMERA_RTSP_URL:?set CAMERA_RTSP_URL in .env}
+      CAMERA_USER: ${CAMERA_USER:?set CAMERA_USER in .env}
+      CAMERA_PASSWORD: ${CAMERA_PASSWORD:?set CAMERA_PASSWORD in .env}
+      SEGMENT_MINUTES: ${CAMERA_SEGMENT_MINUTES:-1}
+      RETENTION_DAYS: ${CAMERA_RETENTION_DAYS:-7}
+      UTC_OFFSET_HOURS: ${CAMERA_UTC_OFFSET_HOURS:-4}   # local time zone, used in file names
+      STORAGE: ${CAMERA_STORAGE:-local}
+      S3_BUCKET: ${CAMERA_S3_BUCKET:-}
+      S3_REGION: ${CAMERA_S3_REGION:-}
+      S3_ENDPOINT: ${CAMERA_S3_ENDPOINT:-}
+      S3_ACCESS_KEY: ${CAMERA_S3_ACCESS_KEY:-}
+      S3_SECRET_KEY: ${CAMERA_S3_SECRET_KEY:-}
+      # Person alerts (camera's own detection, via ONVIF): on when both Telegram values are set.
+      # The camera pushes its events to NOTIFY_CALLBACK_URL (the port published below).
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      NOTIFY_COOLDOWN_SECONDS: ${CAMERA_NOTIFY_COOLDOWN_SECONDS:-5}
+      NOTIFY_EVENTS: ${CAMERA_NOTIFY_EVENTS:-IsPeople,IsLineCross,IsIntrusion,IsMotion,IsTamper,IsTPSmartEvent}
+      NOTIFY_CLIPS: ${CAMERA_NOTIFY_CLIPS:-0}          # recorded segments sent to Telegram per alert (0 = picture only)
+      NOTIFY_TEST: ${CAMERA_NOTIFY_TEST:-}             # set to 1 to send a test alert with a picture at start
+      NOTIFY_CALLBACK_URL: ${CAMERA_NOTIFY_CALLBACK_URL:-http://192.168.100.59:18999/hook}
+    volumes:
+      - ${CAMERA_DIR:-/mnt/ssd/camera}:/recordings   # must exist and be owned by 1000:1000
+    ports:
+      - "192.168.100.59:18999:18999/tcp"   # ONVIF event notifications from the camera (LAN only)
+    mem_limit: 128m
+    cpus: 0.5
