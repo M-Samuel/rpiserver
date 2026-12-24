@@ -4,6 +4,7 @@
 
 mod detect;
 mod mkv;
+mod person;
 
 use std::collections::VecDeque;
 use std::env;
@@ -95,6 +96,17 @@ impl Store {
         }
     }
 
+    /// Time-limited download link for a stored segment (S3 only). The link can
+    /// be made before the segment is uploaded.
+    fn link(&self, key: &str, valid: Duration) -> Option<String> {
+        match self {
+            Store::Local(_) => None,
+            Store::S3 { bucket, creds } => {
+                Some(bucket.get_object(Some(creds), key).sign(valid).to_string())
+            }
+        }
+    }
+
     fn describe(&self, prefix: &str) -> String {
         match self {
             Store::Local(dir) => format!("{}/{prefix}/", dir.display()),
@@ -158,24 +170,23 @@ impl Cfg {
 /// Finished segments waiting to be stored. Bounded: when the total exceeds
 /// `cap` bytes (storage unreachable), the oldest segments are dropped.
 struct Queue {
-    items: Mutex<VecDeque<(String, Bytes, bool)>>,
+    items: Mutex<VecDeque<(String, Bytes)>>,
     notify: Notify,
     cap: usize,
     pending: AtomicUsize, // queued + in flight
 }
 
 impl Queue {
-    /// `clip`: also send this segment to Telegram once stored.
-    fn put(&self, key: String, data: Bytes, clip: bool, front: bool) {
+    fn put(&self, key: String, data: Bytes, front: bool) {
         let mut q = self.items.lock().unwrap();
         if front {
-            q.push_front((key, data, clip));
+            q.push_front((key, data));
         } else {
-            q.push_back((key, data, clip));
+            q.push_back((key, data));
             self.pending.fetch_add(1, Ordering::SeqCst);
         }
-        while q.len() > 1 && q.iter().map(|(_, d, _)| d.len()).sum::<usize>() > self.cap {
-            if let Some((k, d, _)) = q.pop_front() {
+        while q.len() > 1 && q.iter().map(|(_, d)| d.len()).sum::<usize>() > self.cap {
+            if let Some((k, d)) = q.pop_front() {
                 self.pending.fetch_sub(1, Ordering::SeqCst);
                 log(format!("backlog full, dropped {k} ({} KB)", d.len() / 1024));
             }
@@ -184,14 +195,14 @@ impl Queue {
         self.notify.notify_one();
     }
 
-    fn take(&self) -> Option<(String, Bytes, bool)> {
+    fn take(&self) -> Option<(String, Bytes)> {
         self.items.lock().unwrap().pop_front()
     }
 }
 
 async fn uploader(cfg: Arc<Cfg>, queue: Arc<Queue>, http: reqwest::Client) {
     loop {
-        let Some((key, data, clip)) = queue.take() else {
+        let Some((key, data)) = queue.take() else {
             queue.notify.notified().await;
             continue;
         };
@@ -199,16 +210,10 @@ async fn uploader(cfg: Arc<Cfg>, queue: Arc<Queue>, http: reqwest::Client) {
             Ok(()) => {
                 queue.pending.fetch_sub(1, Ordering::SeqCst);
                 log(format!("saved {key} ({} KB)", data.len() / 1024));
-                if let (true, Some(tg)) = (clip, &cfg.telegram) {
-                    match tg.document(&http, &key, &data).await {
-                        Ok(()) => log(format!("sent clip {key}")),
-                        Err(e) => log(format!("sending clip {key} failed: {e}")),
-                    }
-                }
             }
             Err(e) => {
                 log(format!("saving {key} failed, will retry: {e}"));
-                queue.put(key, data, clip, true);
+                queue.put(key, data, true);
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         }
@@ -389,8 +394,7 @@ fn ms(secs: f64) -> u64 {
 async fn record(
     cfg: &Cfg,
     queue: &Queue,
-    detect: &detect::Detect,
-    http: &reqwest::Client,
+    alerter: Option<&Arc<detect::Alerter>>,
     term: &mut Signal,
     int: &mut Signal,
 ) -> Res<()> {
@@ -448,12 +452,14 @@ async fn record(
                     if let Some(s) = seg.take() {
                         // Size the next buffer from this one to avoid regrowth copies.
                         capacity = s.mkv.len() + s.mkv.len() / 8;
-                        queue.put(s.key, Bytes::from(s.mkv.finish()), detect.take_clip(), false);
+                        queue.put(s.key, Bytes::from(s.mkv.finish()), false);
                     }
                     seg = Some(Segment::start(cfg, session.streams(), video, audio, t, capacity)?);
                 }
                 if key {
-                    if let (Some(caption), Some(tg)) = (detect.take_snapshot(), &cfg.telegram) {
+                    if let Some((alerter, req)) =
+                        alerter.and_then(|a| a.detect.take_request().map(|r| (a, r)))
+                    {
                         let v = &session.streams()[video];
                         let h264 = match (v.encoding_name(), v.parameters()) {
                             ("h264", Some(ParametersRef::Video(p))) => {
@@ -461,7 +467,12 @@ async fn record(
                             }
                             _ => None,
                         };
-                        tokio::spawn(detect::send_snapshot(tg.clone(), http.clone(), caption, h264));
+                        // S3 links are valid for at most 7 days.
+                        let days = if cfg.retention_days > 0.0 { cfg.retention_days.min(7.0) } else { 7.0 };
+                        let footage = seg.as_ref().and_then(|s| {
+                            cfg.store.link(&s.key, Duration::from_secs_f64(days * 86400.0))
+                        });
+                        tokio::spawn(detect::send_alert(alerter.clone(), req, h264, footage));
                     }
                 }
                 if let Some(s) = &mut seg {
@@ -481,13 +492,29 @@ async fn record(
         }
     };
     if let Some(s) = seg.take() {
-        queue.put(s.key, Bytes::from(s.mkv.finish()), detect.take_clip(), false);
+        queue.put(s.key, Bytes::from(s.mkv.finish()), false);
     }
     result
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Test mode: camera-recorder detect <model.onnx> <size> <width> <height> <raw rgb24 files...>
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("detect") {
+        let size = args[3].parse().expect("size");
+        let (w, h): (usize, usize) = (args[4].parse().expect("width"), args[5].parse().expect("height"));
+        let t = std::time::Instant::now();
+        let detector = person::Detector::load(&args[2], size).expect("load model");
+        println!("model loaded in {:.2} s", t.elapsed().as_secs_f32());
+        for file in &args[6..] {
+            let rgb = std::fs::read(file).expect("read picture");
+            let t = std::time::Instant::now();
+            let score = detector.person_score(&rgb, w, h).expect("detect");
+            println!("{file} person={score:.2} in {:.2} s", t.elapsed().as_secs_f32());
+        }
+        return;
+    }
     let cfg = match Cfg::from_env() {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -513,10 +540,32 @@ async fn main() {
         tokio::spawn(retention(cfg.clone(), http.clone()));
     }
 
-    let detect = Arc::new(detect::Detect::default());
+    let mut alerter = None;
     if let (Some(tg), Some(creds), Some(callback)) =
         (&cfg.telegram, &cfg.creds, var("NOTIFY_CALLBACK_URL"))
     {
+        // Person detection: on when the model file is present, unless PERSON_DETECTION=0.
+        let model = var("PERSON_MODEL").unwrap_or_else(|| "/yolox_nano.onnx".into());
+        let person = if var("PERSON_DETECTION").as_deref() != Some("0") && Path::new(&model).exists() {
+            let size = number("PERSON_MODEL_SIZE", 416.0).unwrap_or(416.0) as usize;
+            match person::Detector::load(&model, size) {
+                Ok(detector) => {
+                    log("person detection on");
+                    Some(Arc::new(detect::Person {
+                        detector,
+                        threshold: number("PERSON_THRESHOLD", 0.35).unwrap_or(0.35) as f32,
+                        only: matches!(var("PERSON_ONLY").as_deref(), Some("1") | Some("true")),
+                    }))
+                }
+                Err(e) => {
+                    log(format!("person detection off: cannot load {model}: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let detect = Arc::new(detect::Detect::default());
         let listener = detect::Listener {
             listen: var("NOTIFY_LISTEN").unwrap_or_else(|| "0.0.0.0:18999".into()),
             callback,
@@ -534,14 +583,21 @@ async fn main() {
             cooldown: Duration::from_secs_f64(
                 number("NOTIFY_COOLDOWN_SECONDS", 5.0).unwrap_or(5.0).max(0.0),
             ),
-            clips: number("NOTIFY_CLIPS", 0.0).unwrap_or(0.0).max(0.0) as usize,
+            recheck: person.is_some(),
+            debug: var("NOTIFY_DEBUG").is_some(),
         };
         if var("NOTIFY_TEST").is_some() {
-            detect.request_snapshot("Camera recorder started (test alert)".into());
+            detect.request("Camera recorder started (test alert)".into(), false);
         }
         tokio::spawn(listener.run(http.clone(), tg.clone(), detect.clone()));
+        alerter = Some(Arc::new(detect::Alerter {
+            telegram: tg.clone(),
+            http: http.clone(),
+            detect,
+            person,
+        }));
     } else if cfg.telegram.is_some() {
-        log("person alerts off: set CAMERA_USER, CAMERA_PASSWORD and NOTIFY_CALLBACK_URL");
+        log("alerts off: set CAMERA_USER, CAMERA_PASSWORD and NOTIFY_CALLBACK_URL");
     }
 
     let mut term = signal(SignalKind::terminate()).expect("signal handler");
@@ -553,7 +609,7 @@ async fn main() {
         cfg.retention_days
     ));
     loop {
-        match record(&cfg, &queue, &detect, &http, &mut term, &mut int).await {
+        match record(&cfg, &queue, alerter.as_ref(), &mut term, &mut int).await {
             Ok(()) => break,
             Err(e) => log(format!("stream error, reconnecting in 5 s: {e}")),
         }

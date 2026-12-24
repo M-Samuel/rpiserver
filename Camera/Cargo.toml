@@ -14,12 +14,15 @@ retina = "0.4"
 rusty-s3 = "0.7"
 sha1 = "0.10"
 time = "0.3"
+tract-onnx = "0.21"
 tokio = { version = "1", features = ["rt", "macros", "time", "sync", "signal", "net", "io-util"] }
 url = "2"
 
 [profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
+# Speed over size: person detection is CPU-bound. No LTO, to keep builds on a
+# Raspberry Pi tolerable (the model runtime alone takes ~30 minutes to compile).
+opt-level = 3
+lto = false
+codegen-units = 16
 panic = "abort"
 strip = true

@@ -1,16 +1,20 @@
 # camera-recorder
 
 Records a Tapo C310 IP camera 24/7 and sends Telegram alerts when the camera
-detects something. One small Rust program in a Docker container (about 3 MB
-image, 3–7 MB of RAM, under 1% CPU on a Raspberry Pi).
+detects something, with a picture, a person check and a footage link. One Rust
+program in a Docker container (about 20 MB image, 10–40 MB of RAM, under 1% CPU
+on a Raspberry Pi 4 when nothing is happening).
 
 - **Recording:** pulls the camera's RTSP stream (H.264 video + G.711 audio) and
   stores it without transcoding. Each segment is built in RAM, then saved as a
   Matroska (`.mkv`) file to a local folder or an S3-compatible bucket.
 - **Retention:** segments older than `RETENTION_DAYS` are deleted.
-- **Alerts:** uses the camera's own detection (no video analysis on this
-  machine). The camera pushes its events over ONVIF; each alert is a Telegram
-  message with a picture taken from the stream.
+- **Alerts:** triggered by the camera's own detection, pushed over ONVIF. Each
+  alert is one Telegram message with a picture taken from the stream and, with
+  S3 storage, a download link for the footage.
+- **Person check:** the camera only reports motion locally, so the alert
+  picture is checked for a person on this machine. A person in view turns the
+  alert into "Person detected".
 
 ## Files produced
 
@@ -77,7 +81,10 @@ alerts also need the two Telegram values.
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | none | Alerts are on only when both are set |
 | `CAMERA_NOTIFY_EVENTS` | all six | Comma-separated detections to alert on (see below) |
 | `CAMERA_NOTIFY_COOLDOWN_SECONDS` | `5` | Minimum time between alerts; the first is always immediate |
-| `CAMERA_NOTIFY_CLIPS` | `0` | Recorded segments also sent to Telegram per alert (`0` = picture only) |
+| `CAMERA_PERSON_DETECTION` | `1` | Check alert pictures for a person; `0` turns it off |
+| `CAMERA_PERSON_THRESHOLD` | `0.35` | Minimum score (0–1) to call it a person |
+| `CAMERA_PERSON_ONLY` | `0` | `1` sends alerts only when a person is in the picture |
+| `CAMERA_NOTIFY_DEBUG` | none | `1` logs the raw content of every camera event |
 | `CAMERA_NOTIFY_CALLBACK_URL` | `http://192.168.100.59:18999/hook` | Where the camera sends its events: this host's LAN address |
 | `CAMERA_NOTIFY_TEST` | none | `1` sends a test alert with a picture at start |
 
@@ -93,6 +100,8 @@ The program itself reads the same settings without the `CAMERA_` prefix
 | `MAX_BUFFER_MB` | `100` | Segments held in RAM while storage is unreachable; oldest dropped beyond this |
 | `ONVIF_URL` | `http://<camera>:2020/onvif/service` | Camera's ONVIF event service |
 | `NOTIFY_LISTEN` | `0.0.0.0:18999` | Address the event endpoint binds to |
+| `PERSON_MODEL` | `/yolox_nano.onnx` | Detection model inside the image |
+| `PERSON_MODEL_SIZE` | `416` | The model's input size |
 
 ## Alerts
 
@@ -109,13 +118,41 @@ Event types the C310 advertises, and the name to use in `CAMERA_NOTIFY_EVENTS`:
 
 On a detection the recorder sends one Telegram photo with a caption such as
 "Motion detected on the camera". The picture is the next keyframe of the
-stream (keyframes come every 2 seconds), decoded and sent about 4 seconds
+stream (keyframes come every 2 seconds); the alert arrives roughly 5 seconds
 after the event. If the stream is down, the alert is sent as text after 10
 seconds. The first time the camera sends an event type that is not in
 `CAMERA_NOTIFY_EVENTS`, the log says so.
 
-Motion and line crossing fire on anything that moves (laundry, trees), so
-narrow `CAMERA_NOTIFY_EVENTS` or raise the cooldown if alerts get noisy.
+### Person check
+
+This camera (hardware 1.0, firmware 1.3.16) keeps person detection inside the
+Tapo app: locally it only publishes motion and line crossing, even with a
+person in view. So the recorder checks the alert picture itself with a small
+object-detection model (YOLOX-nano, run with `tract`):
+
+- A person in the picture replaces the camera's event name: the one alert says
+  "Person detected on the camera". There is never a second message.
+- While an event stays active, the recorder looks again every
+  `CAMERA_NOTIFY_COOLDOWN_SECONDS` and alerts if a person has arrived since.
+- `CAMERA_PERSON_ONLY=1` drops alerts whose picture has no person.
+- The score is logged with every alert, to help tune `CAMERA_PERSON_THRESHOLD`.
+
+Each check takes about 2 seconds of one core on a Pi 4 (the picture is checked
+whole and as two halves, so that distant people are large enough) and about
+30 MB of RAM. It runs only when the camera reports an event. On test frames
+from this camera, people scored 0.54–0.85 and empty scenes 0.12 or less.
+
+### Footage link
+
+With `CAMERA_STORAGE=s3`, each alert ends with a "Download footage" link to the
+recording that contains the event. It is a pre-signed URL: it works for anyone
+who has the link, without an AWS login, while the bucket stays private. The
+link is in the alert straight away but the file only exists once that segment
+is finished and uploaded, up to a minute later. Links expire with the
+retention period, at most 7 days (an AWS limit).
+
+Without a narrower `CAMERA_NOTIFY_EVENTS`, motion and line crossing fire on
+anything that moves (laundry, trees).
 
 ## How the camera delivers events (C310, firmware 1.3.16)
 
@@ -136,12 +173,19 @@ These were found the hard way and explain the network setup:
   decoded from the video stream.
 - **No firmware change needed.** RTSP and ONVIF come with the stock firmware.
 
-## Storage: local now, S3 later
+## Storage
 
 `CAMERA_STORAGE=local` writes to `CAMERA_DIR`. `CAMERA_STORAGE=s3` uploads each
 finished segment with a single PUT and applies the same retention by deleting
 old objects. Any S3-compatible provider works through `CAMERA_S3_ENDPOINT`.
-The S3 path compiles but has not been run against a real bucket yet.
+
+For Amazon S3, the access key needs this policy (bucket name as an example):
+
+- `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on
+  `arn:aws:s3:::sm44-security-camera/camera/*`
+- `s3:ListBucket` on `arn:aws:s3:::sm44-security-camera`
+
+`GetObject` is what makes the footage links work.
 
 If storage is unreachable, finished segments wait in RAM up to
 `MAX_BUFFER_MB` and the oldest are dropped beyond that. Nothing else is
@@ -161,5 +205,16 @@ buffered on disk.
 |---|---|
 | `src/main.rs` | Settings, RTSP recording loop, storage (local / S3), retention |
 | `src/mkv.rs` | Minimal Matroska writer (video + audio tracks, seek index) |
-| `src/detect.rs` | ONVIF event subscription and endpoint, Telegram, snapshot decoding |
-| `Dockerfile` | Static musl build into a `scratch` image |
+| `src/detect.rs` | ONVIF event subscription and endpoint, Telegram, snapshot decoding, alert logic |
+| `src/person.rs` | Person check on a picture (YOLOX model run with tract) |
+| `Dockerfile` | Static musl build into a `scratch` image, plus the model file |
+
+The first image build compiles the model runtime and takes about 30 minutes on
+a Raspberry Pi 4; later builds reuse the cache and take a minute or two.
+
+To try the person check on a picture (raw RGB, e.g. from
+`ffmpeg -i frame.jpg -pix_fmt rgb24 -f rawvideo frame.rgb`):
+
+```bash
+camera-recorder detect /yolox_nano.onnx 416 1920 1080 frame.rgb
+```

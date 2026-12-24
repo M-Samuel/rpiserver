@@ -1,13 +1,12 @@
 //! Person-detection alerts: listens to the camera's own ONVIF events and
-//! sends a Telegram message, followed by the recorded clip(s).
+//! sends a Telegram alert with a picture taken from the stream.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use bytes::Bytes;
 use sha1::{Digest, Sha1};
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,10 +21,11 @@ pub struct Telegram {
 }
 
 impl Telegram {
-    // Errors are stripped of their URL because it contains the bot token.
+    // Text and captions are Telegram HTML. Errors are stripped of their URL
+    // because it contains the bot token.
     pub async fn message(&self, http: &reqwest::Client, text: &str) -> Res<()> {
         http.post(format!("https://api.telegram.org/bot{}/sendMessage", self.token))
-            .form(&[("chat_id", self.chat.as_str()), ("text", text)])
+            .form(&[("chat_id", self.chat.as_str()), ("text", text), ("parse_mode", "HTML")])
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -38,6 +38,7 @@ impl Telegram {
         let form = reqwest::multipart::Form::new()
             .text("chat_id", self.chat.clone())
             .text("caption", caption.to_owned())
+            .text("parse_mode", "HTML")
             .part("photo", part);
         http.post(format!("https://api.telegram.org/bot{}/sendPhoto", self.token))
             .multipart(form)
@@ -47,56 +48,32 @@ impl Telegram {
             .map_err(|e| e.without_url())?;
         Ok(())
     }
+}
 
-    pub async fn document(&self, http: &reqwest::Client, name: &str, data: &Bytes) -> Res<()> {
-        let part = reqwest::multipart::Part::bytes(data.to_vec())
-            .file_name(name.rsplit('/').next().unwrap_or(name).to_owned())
-            .mime_str("video/x-matroska")?;
-        let form = reqwest::multipart::Form::new()
-            .text("chat_id", self.chat.clone())
-            .text("caption", format!("Camera clip {}", name.rsplit('/').next().unwrap_or(name)))
-            .part("document", part);
-        http.post(format!("https://api.telegram.org/bot{}/sendDocument", self.token))
-            .multipart(form)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| e.without_url())?;
-        Ok(())
-    }
+/// An alert waiting for the recorder to attach a picture.
+pub struct Request {
+    pub caption: String,
+    /// A follow-up look while an event is still active: only worth an alert
+    /// if a person has appeared since the last picture.
+    pub recheck: bool,
 }
 
 /// Shared between the event listener and the recorder.
 #[derive(Default)]
 pub struct Detect {
-    active: AtomicBool,      // a person is in view right now
-    seen: AtomicBool,        // a person was in view during the current segment
-    clips_left: AtomicUsize, // clips still allowed for the current alert
-    snapshot: Mutex<Option<String>>, // caption of an alert waiting for its picture
+    request: Mutex<Option<Request>>,
+    person_in_view: AtomicBool, // result of the last person check
 }
 
 impl Detect {
     /// Called by the recorder on each keyframe: is an alert waiting for a picture?
-    pub fn take_snapshot(&self) -> Option<String> {
-        self.snapshot.lock().unwrap().take()
+    pub fn take_request(&self) -> Option<Request> {
+        self.request.lock().unwrap().take()
     }
 
-    /// Asks the recorder to send `caption` with a picture of the next keyframe.
-    /// If no keyframe arrives in time (stream down), the caller's fallback sends text.
-    pub fn request_snapshot(&self, caption: String) {
-        *self.snapshot.lock().unwrap() = Some(caption);
-    }
-
-    /// Called by the recorder when a segment ends: should it be sent as a clip?
-    pub fn take_clip(&self) -> bool {
-        let seen = self.seen.swap(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
-        if !seen {
-            return false;
-        }
-        #[allow(deprecated)] // fetch_update is still the name on older toolchains
-        self.clips_left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
+    /// Asks the recorder to handle `caption` with a picture of the next keyframe.
+    pub fn request(&self, caption: String, recheck: bool) {
+        *self.request.lock().unwrap() = Some(Request { caption, recheck });
     }
 }
 
@@ -108,7 +85,8 @@ pub struct Listener {
     pub password: String,
     pub events: Vec<String>, // names of the boolean event items to alert on, e.g. IsPeople
     pub cooldown: Duration,
-    pub clips: usize,
+    pub recheck: bool, // person detection is on: keep looking while an event stays active
+    pub debug: bool, // log the raw content of every event
 }
 
 fn escape(s: &str) -> String {
@@ -203,6 +181,10 @@ impl Listener {
         active: &mut HashSet<String>,
         xml: &str,
     ) {
+        if self.debug {
+            let body = xml.split("Body>").nth(1).unwrap_or(xml);
+            log(format!("event raw: {}", body.chars().take(1600).collect::<String>()));
+        }
         // Log each kind of detection the camera sends the first time it is seen,
         // including ones we do not alert on, to show what is available.
         for part in xml.split("Name=\"Is").skip(1) {
@@ -213,11 +195,12 @@ impl Listener {
         }
         for (name, on) in self.values(xml) {
             let was = if on { !active.insert(name.to_owned()) } else { active.remove(name) };
-            detect.active.store(active.iter().any(|n| !n.starts_with("seen:")), Ordering::SeqCst);
-            if !on || was {
+            if !active.iter().any(|n| !n.starts_with("seen:")) {
+                detect.person_in_view.store(false, Ordering::SeqCst);
+            }
+            if !on || last_alert.is_some_and(|t| t.elapsed() < self.cooldown) {
                 continue;
             }
-            detect.seen.store(true, Ordering::SeqCst);
             let what = match name {
                 "IsPeople" => "Person detected",
                 "IsLineCross" => "Line crossing detected",
@@ -227,25 +210,31 @@ impl Listener {
                 "IsTPSmartEvent" => "Smart event detected",
                 other => other,
             };
-            if last_alert.map_or(true, |t| t.elapsed() >= self.cooldown) {
-                *last_alert = Some(Instant::now());
-                detect.clips_left.store(self.clips, Ordering::SeqCst);
-                log(format!("{what}, sending alert"));
-                // The recorder attaches a picture from the next keyframe; if the
-                // stream is down and none comes, send the alert as plain text.
-                detect.request_snapshot(format!("{what} on the camera"));
-                let (detect, telegram, http) = (detect.clone(), telegram.clone(), http.clone());
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    if let Some(caption) = detect.take_snapshot() {
-                        if let Err(e) = telegram.message(&http, &caption).await {
+            if was {
+                // The camera repeats "true" while the event lasts. With person
+                // detection on, look again so someone arriving mid-event is noticed.
+                if self.recheck {
+                    *last_alert = Some(Instant::now());
+                    detect.request(format!("{what} on the camera"), true);
+                }
+                continue;
+            }
+            *last_alert = Some(Instant::now());
+            log(format!("{what}, preparing alert"));
+            // The recorder attaches a picture from the next keyframe; if the
+            // stream is down and none comes, send the alert as plain text.
+            detect.request(format!("{what} on the camera"), false);
+            let (detect, telegram, http) = (detect.clone(), telegram.clone(), http.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if let Some(req) = detect.take_request() {
+                    if !req.recheck {
+                        if let Err(e) = telegram.message(&http, &req.caption).await {
                             log(format!("telegram alert failed: {e}"));
                         }
                     }
-                });
-            } else {
-                log(format!("{what} (within cooldown, no alert)"));
-            }
+                }
+            });
         }
     }
 
@@ -256,13 +245,13 @@ impl Listener {
         let listener = match TcpListener::bind(&self.listen).await {
             Ok(l) => l,
             Err(e) => {
-                log(format!("person alerts off: cannot listen on {}: {e}", self.listen));
+                log(format!("alerts off: cannot listen on {}: {e}", self.listen));
                 return;
             }
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(serve(listener, tx));
-        log(format!("person alerts on, camera will push events to {}", self.callback));
+        log(format!("alerts on, camera will push events to {}", self.callback));
         let mut last_alert = None;
         let mut active: HashSet<String> = HashSet::new();
         loop {
@@ -270,7 +259,6 @@ impl Listener {
                 Ok(a) => a,
                 Err(e) => {
                     active.retain(|n| n.starts_with("seen:"));
-                    detect.active.store(false, Ordering::SeqCst);
                     log(format!("event subscription failed, retrying in 30 s: {e}"));
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     continue;
@@ -362,45 +350,106 @@ pub fn annexb(avcc: &[u8], frame: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn jpeg(h264: &[u8]) -> Res<Vec<u8>> {
+/// Decodes one H.264 keyframe to an RGB picture.
+fn decode(h264: &[u8]) -> Res<(usize, usize, Vec<u8>)> {
     use openh264::formats::YUVSource;
     let mut decoder = openh264::decoder::Decoder::new()?;
     let mut picture = None;
+    let to_rgb = |yuv: &openh264::decoder::DecodedYUV| {
+        let (w, h) = yuv.dimensions();
+        let mut rgb = vec![0u8; w * h * 3];
+        yuv.write_rgb8(&mut rgb);
+        (w, h, rgb)
+    };
     for nal in openh264::nal_units(h264) {
         if let Some(yuv) = decoder.decode(nal)? {
-            let (w, h) = yuv.dimensions();
-            let mut rgb = vec![0u8; w * h * 3];
-            yuv.write_rgb8(&mut rgb);
-            picture = Some((w, h, rgb));
+            picture = Some(to_rgb(&yuv));
         }
     }
     if picture.is_none() {
         if let Some(yuv) = decoder.flush_remaining()?.into_iter().last() {
-            let (w, h) = yuv.dimensions();
-            let mut rgb = vec![0u8; w * h * 3];
-            yuv.write_rgb8(&mut rgb);
-            picture = Some((w, h, rgb));
+            picture = Some(to_rgb(&yuv));
         }
     }
-    let (w, h, rgb) = picture.ok_or("decoder produced no picture")?;
-    let mut out = Vec::new();
-    jpeg_encoder::Encoder::new(&mut out, 80).encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)?;
-    Ok(out)
+    picture.ok_or_else(|| "decoder produced no picture".into())
 }
 
-/// Sends an alert with a picture decoded from `h264` (one keyframe); falls
-/// back to a text-only alert if the frame cannot be decoded.
-pub async fn send_snapshot(telegram: Arc<Telegram>, http: reqwest::Client, caption: String, h264: Option<Vec<u8>>) {
-    let sent = match h264.as_deref().map(jpeg) {
-        Some(Ok(picture)) => telegram.photo(&http, &caption, picture).await,
-        Some(Err(e)) => {
-            log(format!("snapshot failed, sending text only: {e}"));
-            telegram.message(&http, &caption).await
+/// Person detection settings.
+pub struct Person {
+    pub detector: crate::person::Detector,
+    pub threshold: f32,
+    /// Send alerts only when a person is in the picture.
+    pub only: bool,
+}
+
+/// Everything `send_alert` needs besides the request itself.
+pub struct Alerter {
+    pub telegram: Arc<Telegram>,
+    pub http: reqwest::Client,
+    pub detect: Arc<Detect>,
+    pub person: Option<Arc<Person>>,
+}
+
+/// Handles one alert request: decodes the keyframe, checks it for a person
+/// when detection is on, and sends a single Telegram message. A person in the
+/// picture replaces the camera's own event name in the message.
+/// `footage` is a download link for the recording that contains the event.
+pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, footage: Option<String>) {
+    let person = a.person.clone();
+    let work = tokio::task::spawn_blocking(move || -> Res<(Vec<u8>, Option<f32>)> {
+        let (w, h, rgb) = decode(&h264.ok_or("no H.264 keyframe")?)?;
+        let score = match &person {
+            Some(p) => Some(p.detector.person_score(&rgb, w, h)?),
+            None => None,
+        };
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 80).encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)?;
+        Ok((jpeg, score))
+    })
+    .await;
+    let (picture, score) = match work {
+        Ok(Ok((jpeg, score))) => (Some(jpeg), score),
+        Ok(Err(e)) => {
+            log(format!("snapshot failed: {e}"));
+            (None, None)
         }
-        None => telegram.message(&http, &caption).await,
+        Err(e) => {
+            log(format!("snapshot task failed: {e}"));
+            (None, None)
+        }
+    };
+    let found = match (&a.person, score) {
+        (Some(p), Some(s)) => Some(s >= p.threshold),
+        _ => None,
+    };
+    let was_in_view = a.detect.person_in_view.swap(found == Some(true), Ordering::SeqCst);
+    let note = score.map(|s| format!(" (person score {s:.2})")).unwrap_or_default();
+    let mut caption = req.caption.clone();
+    if req.recheck {
+        // Follow-up look during an ongoing event: only a newly arrived person matters.
+        if found != Some(true) || was_in_view {
+            return;
+        }
+        caption = "Person detected on the camera".into();
+    } else if found == Some(true) {
+        caption = "Person detected on the camera".into();
+    } else if found == Some(false) && a.person.as_ref().is_some_and(|p| p.only) {
+        log(format!("{}: no person in the picture, not sent{note}", req.caption));
+        return;
+    }
+    let mut text = escape(&caption);
+    if let Some(url) = footage {
+        text.push_str(&format!(
+            "\n<a href=\"{}\">Download footage</a> (ready about a minute after the alert)",
+            escape(&url)
+        ));
+    }
+    let sent = match picture {
+        Some(jpeg) => a.telegram.photo(&a.http, &text, jpeg).await,
+        None => a.telegram.message(&a.http, &text).await,
     };
     match sent {
-        Ok(()) => log("alert sent"),
+        Ok(()) => log(format!("alert sent: {caption}{note}")),
         Err(e) => log(format!("telegram alert failed: {e}")),
     }
 }
