@@ -21,23 +21,43 @@ impl Detector {
         Ok(Detector { model, size })
     }
 
-    /// Confidence (0..1) that the RGB picture contains a person.
+    /// Looks for people in the RGB picture. Returns the best confidence (0..1)
+    /// and the outline of each person scoring at least `threshold`.
     ///
     /// The picture is checked whole and, when it is wide, also as two
     /// overlapping halves so that people far from the camera are large enough
     /// for the model to see.
-    pub fn person_score(&self, rgb: &[u8], w: usize, h: usize) -> Res<f32> {
-        let mut best = self.score_region(rgb, w, h, 0, w)?;
+    pub fn people(&self, rgb: &[u8], w: usize, h: usize, threshold: f32) -> Res<(f32, Vec<Found>)> {
+        let mut all = Vec::new();
+        let mut best = self.scan_region(rgb, w, h, 0, w, threshold, &mut all)?;
         if w > self.size * 2 {
             let part = w * 6 / 10;
-            best = best.max(self.score_region(rgb, w, h, 0, part)?);
-            best = best.max(self.score_region(rgb, w, h, w - part, part)?);
+            best = best.max(self.scan_region(rgb, w, h, 0, part, threshold, &mut all)?);
+            best = best.max(self.scan_region(rgb, w, h, w - part, part, threshold, &mut all)?);
         }
-        Ok(best)
+        // The same person is found several times: keep the best outline of each.
+        all.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut kept: Vec<Found> = Vec::new();
+        for f in all {
+            if kept.iter().all(|k| k.overlap(&f) < 0.4) {
+                kept.push(f);
+            }
+        }
+        Ok((best, kept))
     }
 
-    /// Scores the vertical strip `[x0, x0 + rw)` of the picture.
-    fn score_region(&self, rgb: &[u8], w: usize, h: usize, x0: usize, rw: usize) -> Res<f32> {
+    /// Scans the vertical strip `[x0, x0 + rw)` of the picture.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_region(
+        &self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        x0: usize,
+        rw: usize,
+        threshold: f32,
+        found: &mut Vec<Found>,
+    ) -> Res<f32> {
         let s = self.size;
         // Letterbox: scale to fit, top-left aligned, grey padding; BGR, 0..255 (YOLOX convention).
         let scale = (s as f32 / rw as f32).min(s as f32 / h as f32);
@@ -74,11 +94,74 @@ impl Detector {
         let out = self.model.run(tvec!(Tensor::from(input).into()))?;
         let out = out[0].to_array_view::<f32>()?;
         // Rows are [x, y, w, h, objectness, class scores...]; class 0 is "person".
-        let rows = out.shape()[1];
+        // They cover three grids (cells of 8, 16 and 32 pixels), row by row;
+        // x, y are offsets within the cell and w, h are logarithms, in cells.
         let mut best = 0f32;
-        for i in 0..rows {
-            best = best.max(out[[0, i, 4]] * out[[0, i, 5]]);
+        let mut i = 0;
+        for stride in [8usize, 16, 32] {
+            let cells = s / stride;
+            for gy in 0..cells {
+                for gx in 0..cells {
+                    let score = out[[0, i, 4]] * out[[0, i, 5]];
+                    best = best.max(score);
+                    if score >= threshold {
+                        let st = stride as f32;
+                        let cx = (out[[0, i, 0]] + gx as f32) * st;
+                        let cy = (out[[0, i, 1]] + gy as f32) * st;
+                        let (bw, bh) = (out[[0, i, 2]].exp() * st, out[[0, i, 3]].exp() * st);
+                        // Back from model pixels to picture pixels.
+                        let px = |v: f32, max: usize| (v / scale).clamp(0.0, max as f32) as usize;
+                        found.push(Found {
+                            x0: (x0 + px(cx - bw / 2.0, rw)).min(w),
+                            y0: px(cy - bh / 2.0, h),
+                            x1: (x0 + px(cx + bw / 2.0, rw)).min(w),
+                            y1: px(cy + bh / 2.0, h),
+                            score,
+                        });
+                    }
+                    i += 1;
+                }
+            }
         }
         Ok(best)
+    }
+}
+
+/// A person found in the picture: corners of the outline, in pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Found {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+    pub score: f32,
+}
+
+impl Found {
+    /// Shared area as a fraction of the smaller of the two outlines.
+    fn overlap(&self, o: &Found) -> f32 {
+        let w = self.x1.min(o.x1).saturating_sub(self.x0.max(o.x0));
+        let h = self.y1.min(o.y1).saturating_sub(self.y0.max(o.y0));
+        let area = |f: &Found| ((f.x1 - f.x0) * (f.y1 - f.y0)).max(1);
+        (w * h) as f32 / area(self).min(area(o)) as f32
+    }
+
+    /// Draws a half-transparent outline on an RGB picture.
+    pub fn draw(&self, rgb: &mut [u8], w: usize, h: usize) {
+        const COLOUR: [u8; 3] = [255, 221, 0];
+        let t = (w / 320).max(2); // line thickness
+        let (x0, y0) = (self.x0.saturating_sub(t), self.y0.saturating_sub(t));
+        let (x1, y1) = ((self.x1 + t).min(w), (self.y1 + t).min(h));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let edge = x < x0 + t || x + t >= x1 || y < y0 + t || y + t >= y1;
+                if edge {
+                    // Half transparent: the picture stays visible through the line.
+                    for (px, c) in rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].iter_mut().zip(COLOUR) {
+                        *px = ((*px as u16 + c as u16) / 2) as u8;
+                    }
+                }
+            }
+        }
     }
 }

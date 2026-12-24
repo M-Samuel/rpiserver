@@ -178,6 +178,8 @@ object-detection model (YOLOX-nano, run with `tract`):
   motion lasts.
 - With `IsMotion` in `CAMERA_NOTIFY_EVENTS` instead, every motion alerts, and
   the caption becomes "Person detected" when a person is in the picture.
+- Each person found is marked in the alert picture with a half-transparent
+  yellow outline.
 - `CAMERA_PERSON_ONLY=1` drops alerts whose picture has no person.
 - The score is logged with every alert, to help tune `CAMERA_PERSON_THRESHOLD`.
 

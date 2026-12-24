@@ -642,8 +642,17 @@ async fn main() {
         for file in &args[6..] {
             let rgb = std::fs::read(file).expect("read picture");
             let t = std::time::Instant::now();
-            let score = detector.person_score(&rgb, w, h).expect("detect");
+            let mut rgb = rgb;
+            let (score, people) = detector.people(&rgb, w, h, 0.25).expect("detect");
             println!("{file} person={score:.2} in {:.2} s", t.elapsed().as_secs_f32());
+            for found in &people {
+                println!("  {found:?}");
+                found.draw(&mut rgb, w, h);
+            }
+            // With OUTLINE_DIR set, write the picture with its outlines there.
+            if let (Some(dir), Some(name)) = (var("OUTLINE_DIR"), Path::new(file).file_name()) {
+                let _ = std::fs::write(Path::new(&dir).join(name), &rgb);
+            }
         }
         return;
     }

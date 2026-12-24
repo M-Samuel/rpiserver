@@ -461,9 +461,15 @@ pub struct Alerter {
 pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, footage: Option<String>) {
     let person = a.person.clone();
     let work = tokio::task::spawn_blocking(move || -> Res<(Vec<u8>, Option<f32>)> {
-        let (w, h, rgb) = decode(&h264.ok_or("no H.264 keyframe")?)?;
+        let (w, h, mut rgb) = decode(&h264.ok_or("no H.264 keyframe")?)?;
         let score = match &person {
-            Some(p) => Some(p.detector.person_score(&rgb, w, h)?),
+            Some(p) => {
+                let (score, people) = p.detector.people(&rgb, w, h, p.threshold)?;
+                for found in &people {
+                    found.draw(&mut rgb, w, h);
+                }
+                Some(score)
+            }
             None => None,
         };
         let mut jpeg = Vec::new();
