@@ -190,7 +190,7 @@ services:
     mem_limit: 256m
     memswap_limit: 256m                # no swap on top of the memory limit
     pids_limit: 64
-    cpus: 0.5
+    cpus: 1.0
 
 networks:
   camera:   # camera-recorder only
