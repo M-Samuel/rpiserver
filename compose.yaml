@@ -186,5 +186,11 @@ services:
       - ${CAMERA_DIR:-/mnt/ssd/camera}:/recordings   # must exist and be owned by 1000:1000
     ports:
       - "192.168.100.59:18999:18999/tcp"   # ONVIF event notifications from the camera (LAN only)
+    networks: [camera]                 # own network: cannot reach the other containers
     mem_limit: 256m
+    memswap_limit: 256m                # no swap on top of the memory limit
+    pids_limit: 64
     cpus: 0.5
+
+networks:
+  camera:   # camera-recorder only

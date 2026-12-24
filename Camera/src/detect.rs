@@ -288,7 +288,14 @@ impl Listener {
             }
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        tokio::spawn(serve(listener, tx));
+        // Only the camera may post events: anything else on the LAN is refused.
+        let camera = url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().and_then(|h| h.parse::<std::net::IpAddr>().ok()));
+        if camera.is_none() {
+            log("camera address is not an IP: the event endpoint accepts any sender");
+        }
+        tokio::spawn(serve(listener, tx, camera));
         log(format!("alerts on, camera will push events to {}", self.callback));
         let mut last_alert = None;
         let mut last_check = None;
@@ -317,14 +324,32 @@ impl Listener {
 
 /// Minimal HTTP endpoint for the camera's notifications: reads one POST,
 /// answers 200 and hands the body to the listener.
-async fn serve(listener: TcpListener, tx: mpsc::UnboundedSender<String>) {
+async fn serve(
+    listener: TcpListener,
+    tx: mpsc::UnboundedSender<String>,
+    camera: Option<std::net::IpAddr>,
+) {
+    // A few connections at a time is plenty for one camera.
+    let slots = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut refused = HashSet::new();
     loop {
-        let Ok((mut sock, _)) = listener.accept().await else {
+        let Ok((mut sock, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        let from = peer.ip().to_canonical();
+        if camera.is_some_and(|c| c != from) {
+            if refused.len() < 32 && refused.insert(from) {
+                log(format!("refused a connection to the event endpoint from {from}"));
+            }
+            continue;
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
         let tx = tx.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let read = async {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];

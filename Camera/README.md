@@ -211,6 +211,18 @@ what was in memory at that moment.
 With `CAMERA_STORAGE=local` there is no second place to write to: segments
 wait in memory and the oldest are dropped beyond the limit.
 
+## Container hardening
+
+- Runs as an unprivileged user in a `scratch` image: no shell, no package
+  manager, only the program and the model file.
+- Read-only root filesystem, all capabilities dropped, `no-new-privileges`.
+- Its own Docker network, so it cannot reach the other containers.
+- Limits: 256 MB of memory with no swap on top, half a CPU core, 64 processes.
+- The only writable path is the recordings folder on the SSD.
+- The event endpoint (port 18999) is published on the LAN address only and
+  accepts connections from the camera's IP address alone. Docker-published
+  ports bypass ufw, so this check is done by the program itself.
+
 ## Log
 
 To spare the SD card, Docker keeps no log for this container (`docker logs`
