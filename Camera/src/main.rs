@@ -541,6 +541,7 @@ async fn main() {
     }
 
     let mut alerter = None;
+    let mut events = None;
     if let (Some(tg), Some(creds), Some(callback)) =
         (&cfg.telegram, &cfg.creds, var("NOTIFY_CALLBACK_URL"))
     {
@@ -566,7 +567,7 @@ async fn main() {
             None
         };
         let detect = Arc::new(detect::Detect::default());
-        let listener = detect::Listener {
+        let listener = Arc::new(detect::Listener {
             listen: var("NOTIFY_LISTEN").unwrap_or_else(|| "0.0.0.0:18999".into()),
             callback,
             url: var("ONVIF_URL").unwrap_or_else(|| {
@@ -585,11 +586,13 @@ async fn main() {
             ),
             recheck: person.is_some(),
             debug: var("NOTIFY_DEBUG").is_some(),
-        };
+            current: Mutex::new(None),
+        });
         if var("NOTIFY_TEST").is_some() {
             detect.request("Camera recorder started (test alert)".into(), false);
         }
-        tokio::spawn(listener.run(http.clone(), tg.clone(), detect.clone()));
+        tokio::spawn(listener.clone().run(http.clone(), tg.clone(), detect.clone()));
+        events = Some(listener);
         alerter = Some(Arc::new(detect::Alerter {
             telegram: tg.clone(),
             http: http.clone(),
@@ -621,6 +624,9 @@ async fn main() {
     }
     // Give the last segment a chance to be stored before the container is killed.
     log("stopping, flushing last segment");
+    if let Some(listener) = &events {
+        listener.unsubscribe(&http).await;
+    }
     for _ in 0..80 {
         if queue.pending.load(Ordering::SeqCst) == 0 {
             break;

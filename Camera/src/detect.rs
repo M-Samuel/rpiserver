@@ -87,6 +87,7 @@ pub struct Listener {
     pub cooldown: Duration,
     pub recheck: bool, // person detection is on: keep looking while an event stays active
     pub debug: bool, // log the raw content of every event
+    pub current: Mutex<Option<String>>, // address of our live subscription on the camera
 }
 
 fn escape(s: &str) -> String {
@@ -160,7 +161,7 @@ impl Listener {
             concat!(
                 r#"<Subscribe xmlns="http://docs.oasis-open.org/wsn/b-2"><ConsumerReference>"#,
                 r#"<wsa:Address>{}</wsa:Address></ConsumerReference>"#,
-                r#"<InitialTerminationTime>PT600S</InitialTerminationTime></Subscribe>"#
+                r#"<InitialTerminationTime>PT300S</InitialTerminationTime></Subscribe>"#
             ),
             escape(&self.callback)
         );
@@ -241,7 +242,17 @@ impl Listener {
     /// The camera only delivers events by pushing them to us (it returns
     /// nothing when polled), so we listen on `listen` and ask the camera to
     /// POST notifications to `callback`.
-    pub async fn run(self, http: reqwest::Client, telegram: Arc<Telegram>, detect: Arc<Detect>) {
+    /// Releases our subscription on the camera. The camera allows only three,
+    /// and each lives for minutes, so this must also run on shutdown.
+    pub async fn unsubscribe(&self, http: &reqwest::Client) {
+        let addr = self.current.lock().unwrap().take();
+        if let Some(addr) = addr {
+            let body = r#"<Unsubscribe xmlns="http://docs.oasis-open.org/wsn/b-2"/>"#;
+            let _ = tokio::time::timeout(Duration::from_secs(4), self.soap(http, &addr, true, body)).await;
+        }
+    }
+
+    pub async fn run(self: Arc<Self>, http: reqwest::Client, telegram: Arc<Telegram>, detect: Arc<Detect>) {
         let listener = match TcpListener::bind(&self.listen).await {
             Ok(l) => l,
             Err(e) => {
@@ -264,15 +275,13 @@ impl Listener {
                     continue;
                 }
             };
-            // Subscriptions expire on the camera after 10 minutes; replace ours every 5.
-            let until = tokio::time::Instant::now() + Duration::from_secs(300);
+            *self.current.lock().unwrap() = Some(addr);
+            // Subscriptions expire on the camera after 5 minutes; replace ours every 2.
+            let until = tokio::time::Instant::now() + Duration::from_secs(120);
             while let Ok(Some(xml)) = tokio::time::timeout_at(until, rx.recv()).await {
                 self.on_event(&http, &telegram, &detect, &mut last_alert, &mut active, &xml).await;
             }
-            // The camera allows very few subscriptions, so always release the old one.
-            let _ = self
-                .soap(&http, &addr, true, r#"<Unsubscribe xmlns="http://docs.oasis-open.org/wsn/b-2"/>"#)
-                .await;
+            self.unsubscribe(&http).await;
         }
     }
 }
