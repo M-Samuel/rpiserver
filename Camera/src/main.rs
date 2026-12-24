@@ -188,7 +188,11 @@ impl Cfg {
             utc_offset_hours: number("UTC_OFFSET_HOURS", 0.0)?,
             store: Store::from_env()?,
             telegram: match (var("TELEGRAM_BOT_TOKEN"), var("TELEGRAM_CHAT_ID")) {
-                (Some(token), Some(chat)) => Some(Arc::new(detect::Telegram { token, chat })),
+                (Some(token), Some(chat)) => Some(Arc::new(detect::Telegram {
+                    token,
+                    chat,
+                    utc_offset_hours: number("UTC_OFFSET_HOURS", 0.0)?,
+                })),
                 _ => None,
             },
         })

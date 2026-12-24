@@ -153,7 +153,8 @@ Event types the C310 advertises, and the name to use in `CAMERA_NOTIFY_EVENTS`:
 | `IsTPSmartEvent` | TP-Link smart event | not yet |
 
 On a detection the recorder sends one Telegram photo with a caption such as
-"Line crossing detected on the camera". The picture is the next keyframe of
+"Line crossing detected on the camera", followed by the local date and time
+of the picture (`CAMERA_UTC_OFFSET_HOURS`). The picture is the next keyframe of
 the stream (keyframes come every 2 seconds); the alert arrives 4–5 seconds
 after the event. If the stream is down, the alert is sent as text after 10
 seconds. The first time the camera sends an event type that is not in

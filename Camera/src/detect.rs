@@ -18,9 +18,24 @@ use crate::{log, Res};
 pub struct Telegram {
     pub token: String,
     pub chat: String,
+    pub utc_offset_hours: f64, // local time zone, for the date in messages
 }
 
 impl Telegram {
+    /// Local date and time, as shown in alert messages.
+    pub fn stamp(&self) -> String {
+        let t = OffsetDateTime::now_utc() + time::Duration::seconds_f64(self.utc_offset_hours * 3600.0);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.year(),
+            t.month() as u8,
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        )
+    }
+
     // Text and captions are Telegram HTML. Errors are stripped of their URL
     // because it contains the bot token.
     pub async fn message(&self, http: &reqwest::Client, text: &str) -> Res<()> {
@@ -258,7 +273,8 @@ impl Listener {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 if let Some(req) = detect.take_request() {
                     if !req.recheck {
-                        if let Err(e) = telegram.message(&http, &req.caption).await {
+                        let text = format!("{}\n{}", escape(&req.caption), telegram.stamp());
+                        if let Err(e) = telegram.message(&http, &text).await {
                             log(format!("telegram alert failed: {e}"));
                         }
                     }
@@ -459,6 +475,7 @@ pub struct Alerter {
 /// picture replaces the camera's own event name in the message.
 /// `footage` is a download link for the recording that contains the event.
 pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, footage: Option<String>) {
+    let when = a.telegram.stamp(); // the moment of the picture
     let person = a.person.clone();
     let work = tokio::task::spawn_blocking(move || -> Res<(Vec<u8>, Option<f32>)> {
         let (w, h, mut rgb) = decode(&h264.ok_or("no H.264 keyframe")?)?;
@@ -507,7 +524,7 @@ pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, fo
         log(format!("{}: no person in the picture, not sent{note}", req.caption));
         return;
     }
-    let mut text = escape(&caption);
+    let mut text = format!("{}\n{when}", escape(&caption));
     if let Some(url) = footage {
         text.push_str(&format!(
             "\n<a href=\"{}\">Download footage</a> (ready about a minute after the alert)",
