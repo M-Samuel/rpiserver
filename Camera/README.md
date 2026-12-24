@@ -78,6 +78,9 @@ alerts also need the two Telegram values.
 | `CAMERA_S3_BUCKET`, `CAMERA_S3_ACCESS_KEY`, `CAMERA_S3_SECRET_KEY` | none | Required for `s3` storage |
 | `CAMERA_S3_PREFIX` | `camera` | Top folder for the footage, in the bucket or under `CAMERA_DIR`. The S3 policy must cover this folder |
 | `CAMERA_S3_REGION` | `us-east-1` | |
+| `CAMERA_MAX_BUFFER_MB` | `100` | Clips held in memory while S3 is unreachable; beyond this they go to the SSD |
+| `CAMERA_MAX_SPOOL_GB` | `50` | Clips held on the SSD (`CAMERA_DIR/.pending`) until S3 is back; oldest dropped beyond this |
+| `CAMERA_LOG_MAX_MB` | `50` | Size limit of the log kept on the SSD |
 | `CAMERA_S3_ENDPOINT` | Amazon S3 | Set for other providers (e.g. Backblaze B2) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | none | Alerts are on only when both are set |
 | `CAMERA_NOTIFY_EVENTS` | `IsPeople,IsLineCross,IsTamper` | Comma-separated detections that send an alert (see below) |
@@ -98,7 +101,6 @@ The program itself reads the same settings without the `CAMERA_` prefix
 |---|---|---|
 | `LOCAL_DIR` | `/recordings` | Folder inside the container for `local` storage |
 | `S3_PATH_STYLE` | `false` | `true` for MinIO-style endpoints |
-| `MAX_BUFFER_MB` | `100` | Segments held in RAM while storage is unreachable; oldest dropped beyond this |
 | `ONVIF_URL` | `http://<camera>:2020/onvif/service` | Camera's ONVIF event service |
 | `NOTIFY_LISTEN` | `0.0.0.0:18999` | Address the event endpoint binds to |
 | `PERSON_MODEL` | `/yolox_nano.onnx` | Detection model inside the image |
@@ -190,14 +192,37 @@ old objects. Any S3-compatible provider works through `CAMERA_S3_ENDPOINT`.
 For Amazon S3, the access key needs this policy (bucket name as an example):
 
 - `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on
-  `arn:aws:s3:::sm44-security-camera/camera/*`
+  `arn:aws:s3:::sm44-security-camera/frontdoor/*` (the folder set by
+  `CAMERA_S3_PREFIX`)
 - `s3:ListBucket` on `arn:aws:s3:::sm44-security-camera`
 
 `GetObject` is what makes the footage links work.
 
-If storage is unreachable, finished segments wait in RAM up to
-`MAX_BUFFER_MB` and the oldest are dropped beyond that. Nothing else is
-buffered on disk.
+### When S3 is unreachable
+
+Finished segments wait in memory, up to `CAMERA_MAX_BUFFER_MB`. Beyond that
+the oldest are written to `CAMERA_DIR/.pending` on the SSD, up to
+`CAMERA_MAX_SPOOL_GB` (50 GB is about four and a half days). Once S3 answers
+again, the segments in memory are uploaded first, then those on disk, and each
+file is removed from the SSD as soon as it is uploaded. Segments still in
+memory when the container stops are written to disk too. A power cut loses
+what was in memory at that moment.
+
+With `CAMERA_STORAGE=local` there is no second place to write to: segments
+wait in memory and the oldest are dropped beyond the limit.
+
+## Log
+
+To spare the SD card, Docker keeps no log for this container (`docker logs`
+shows nothing). The recorder writes its log to the SSD instead:
+
+```bash
+tail -f /mnt/ssd/camera/.logs/camera-recorder.log
+```
+
+At half of `CAMERA_LOG_MAX_MB` the file is renamed to `camera-recorder.log.1`
+(replacing the previous one) and a new file starts, so the two together stay
+within the limit.
 
 ## Behaviour worth knowing
 

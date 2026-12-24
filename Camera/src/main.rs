@@ -9,7 +9,6 @@ mod person;
 use std::collections::VecDeque;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,10 +26,31 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const SIGN_TTL: Duration = Duration::from_secs(3600);
 
+/// Log file on disk (LOG_FILE), kept within LOG_MAX_MB by rotating once:
+/// the full file becomes `<name>.1` and a new one is started.
+struct LogFile {
+    path: PathBuf,
+    file: std::fs::File,
+    size: u64,
+    half: u64, // rotate at half the limit: current file + one old file
+}
+
+static LOG_FILE: Mutex<Option<LogFile>> = Mutex::new(None);
+
+fn open_log(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let size = file.metadata()?.len();
+    Ok((file, size))
+}
+
 fn log(msg: impl AsRef<str>) {
+    use std::io::Write;
     let t = OffsetDateTime::now_utc();
-    println!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {}",
+    let line = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {}\n",
         t.year(),
         t.month() as u8,
         t.day(),
@@ -39,6 +59,21 @@ fn log(msg: impl AsRef<str>) {
         t.second(),
         msg.as_ref()
     );
+    print!("{line}");
+    if let Some(log) = LOG_FILE.lock().unwrap().as_mut() {
+        if log.size + line.len() as u64 > log.half {
+            let mut old = log.path.clone().into_os_string();
+            old.push(".1");
+            let _ = std::fs::rename(&log.path, old);
+            if let Ok((file, size)) = open_log(&log.path) {
+                log.file = file;
+                log.size = size;
+            }
+        }
+        if log.file.write_all(line.as_bytes()).is_ok() {
+            log.size += line.len() as u64;
+        }
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -117,14 +152,7 @@ impl Store {
     async fn save(&self, http: &reqwest::Client, key: &str, data: &Bytes) -> Res<()> {
         match self {
             Store::Local(dir) => {
-                let path = dir.join(key);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                // Write under a temporary name so a half-written file is never seen as a segment.
-                let tmp = path.with_extension("part");
-                std::fs::write(&tmp, data)?;
-                std::fs::rename(&tmp, &path)?;
+                write_file(&dir.join(key), data)?;
             }
             Store::S3 { bucket, creds } => {
                 let url = bucket.put_object(Some(creds), key).sign(SIGN_TTL);
@@ -167,53 +195,157 @@ impl Cfg {
     }
 }
 
-/// Finished segments waiting to be stored. Bounded: when the total exceeds
-/// `cap` bytes (storage unreachable), the oldest segments are dropped.
+/// Finished segments waiting to be stored. They wait in memory; when the
+/// total exceeds `cap` bytes (storage unreachable), the oldest are moved to
+/// the `spool` folder on disk and uploaded once storage is reachable again.
+/// Without a spool folder the oldest are dropped instead.
 struct Queue {
     items: Mutex<VecDeque<(String, Bytes)>>,
     notify: Notify,
     cap: usize,
-    pending: AtomicUsize, // queued + in flight
+    spool: Option<PathBuf>,
+    spool_cap: u64,
+}
+
+/// Segment files under `dir`, oldest first (names sort by time), with sizes.
+fn spooled(dir: &Path) -> Vec<(PathBuf, u64)> {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => walk(&path, out),
+                Ok(m) if path.extension().is_some_and(|e| e == "mkv") => out.push((path, m.len())),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Write under a temporary name so a half-written file is never seen as a segment.
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
 }
 
 impl Queue {
-    fn put(&self, key: String, data: Bytes, front: bool) {
+    fn put(&self, key: String, data: Bytes) {
         let mut q = self.items.lock().unwrap();
-        if front {
-            q.push_front((key, data));
-        } else {
-            q.push_back((key, data));
-            self.pending.fetch_add(1, Ordering::SeqCst);
-        }
+        q.push_back((key, data));
+        let mut overflow = Vec::new();
         while q.len() > 1 && q.iter().map(|(_, d)| d.len()).sum::<usize>() > self.cap {
-            if let Some((k, d)) = q.pop_front() {
-                self.pending.fetch_sub(1, Ordering::SeqCst);
-                log(format!("backlog full, dropped {k} ({} KB)", d.len() / 1024));
-            }
+            overflow.extend(q.pop_front());
         }
         drop(q);
+        for (key, data) in overflow {
+            self.spill(&key, &data);
+        }
         self.notify.notify_one();
     }
 
-    fn take(&self) -> Option<(String, Bytes)> {
-        self.items.lock().unwrap().pop_front()
+    /// Moves a segment out of memory: to the spool folder, or nowhere.
+    fn spill(&self, key: &str, data: &[u8]) {
+        let Some(dir) = &self.spool else {
+            log(format!("backlog full, dropped {key} ({} KB)", data.len() / 1024));
+            return;
+        };
+        // Keep the spool within its limit by giving up the oldest footage.
+        let files = spooled(dir);
+        let mut total: u64 = files.iter().map(|(_, s)| s).sum::<u64>() + data.len() as u64;
+        for (path, size) in &files {
+            if total <= self.spool_cap {
+                break;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                total -= size;
+                log(format!("disk backlog full, dropped {}", path.display()));
+            }
+        }
+        match write_file(&dir.join(key), data) {
+            Ok(()) => log(format!("storage unreachable, kept {key} on disk")),
+            Err(e) => log(format!("dropped {key}: cannot write to {}: {e}", dir.display())),
+        }
+    }
+
+    fn front(&self) -> Option<(String, Bytes)> {
+        self.items.lock().unwrap().front().cloned()
+    }
+
+    fn remove(&self, key: &str) {
+        self.items.lock().unwrap().retain(|(k, _)| k != key);
+    }
+
+    fn len(&self) -> usize {
+        self.items.lock().unwrap().len()
+    }
+
+    /// On shutdown: whatever could not be stored in time goes to disk.
+    fn spill_all(&self) {
+        let items: Vec<_> = self.items.lock().unwrap().drain(..).collect();
+        for (key, data) in items {
+            self.spill(&key, &data);
+        }
     }
 }
 
+/// Stores segments: those in memory first, then any left on disk by an outage.
 async fn uploader(cfg: Arc<Cfg>, queue: Arc<Queue>, http: reqwest::Client) {
+    let mut failing = false;
     loop {
-        let Some((key, data)) = queue.take() else {
-            queue.notify.notified().await;
-            continue;
+        let (key, data, file) = match queue.front() {
+            Some((key, data)) => (key, data, None),
+            None => {
+                let next = queue.spool.as_ref().and_then(|dir| {
+                    let (path, _) = spooled(dir).into_iter().next()?;
+                    let key = path.strip_prefix(dir).ok()?.to_str()?.to_owned();
+                    Some((key, path))
+                });
+                let Some((key, path)) = next else {
+                    queue.notify.notified().await;
+                    continue;
+                };
+                match std::fs::read(&path) {
+                    Ok(data) => (key, Bytes::from(data), Some(path)),
+                    Err(e) => {
+                        log(format!("cannot read {}: {e}", path.display()));
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        continue;
+                    }
+                }
+            }
         };
         match cfg.store.save(&http, &key, &data).await {
             Ok(()) => {
-                queue.pending.fetch_sub(1, Ordering::SeqCst);
-                log(format!("saved {key} ({} KB)", data.len() / 1024));
+                if failing {
+                    failing = false;
+                    log("storage reachable again");
+                }
+                match &file {
+                    Some(path) => {
+                        let _ = std::fs::remove_file(path);
+                        if let Some(day) = path.parent() {
+                            let _ = std::fs::remove_dir(day); // only succeeds once empty
+                        }
+                        log(format!("saved {key} from disk ({} KB)", data.len() / 1024));
+                    }
+                    None => {
+                        queue.remove(&key);
+                        log(format!("saved {key} ({} KB)", data.len() / 1024));
+                    }
+                }
             }
             Err(e) => {
-                log(format!("saving {key} failed, will retry: {e}"));
-                queue.put(key, data, true);
+                if !failing {
+                    failing = true;
+                    log(format!("saving {key} failed, retrying every 10 s: {e}"));
+                }
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         }
@@ -452,7 +584,7 @@ async fn record(
                     if let Some(s) = seg.take() {
                         // Size the next buffer from this one to avoid regrowth copies.
                         capacity = s.mkv.len() + s.mkv.len() / 8;
-                        queue.put(s.key, Bytes::from(s.mkv.finish()), false);
+                        queue.put(s.key, Bytes::from(s.mkv.finish()));
                     }
                     seg = Some(Segment::start(cfg, session.streams(), video, audio, t, capacity)?);
                 }
@@ -492,7 +624,7 @@ async fn record(
         }
     };
     if let Some(s) = seg.take() {
-        queue.put(s.key, Bytes::from(s.mkv.finish()), false);
+        queue.put(s.key, Bytes::from(s.mkv.finish()));
     }
     result
 }
@@ -515,19 +647,36 @@ async fn main() {
         }
         return;
     }
+    if let Some(path) = var("LOG_FILE").map(PathBuf::from) {
+        match open_log(&path) {
+            Ok((file, size)) => {
+                let half = (number("LOG_MAX_MB", 50.0).unwrap_or(50.0) * 1048576.0 / 2.0) as u64;
+                *LOG_FILE.lock().unwrap() = Some(LogFile { path, file, size, half });
+            }
+            Err(e) => eprintln!("cannot open log file {}: {e}", path.display()),
+        }
+    }
     let cfg = match Cfg::from_env() {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            eprintln!("configuration error: {e}");
+            log(format!("configuration error: {e}"));
             std::process::exit(2);
         }
     };
-    let cap_mb = number("MAX_BUFFER_MB", 100.0).unwrap_or(100.0);
+    // With S3 storage, segments that cannot be uploaded overflow from memory
+    // to a folder on disk and are uploaded later.
+    let spool = match &cfg.store {
+        Store::S3 { .. } => {
+            Some(PathBuf::from(var("SPOOL_DIR").unwrap_or_else(|| "/recordings/.pending".into())))
+        }
+        Store::Local(_) => None,
+    };
     let queue = Arc::new(Queue {
         items: Mutex::new(VecDeque::new()),
         notify: Notify::new(),
-        cap: (cap_mb * 1048576.0) as usize,
-        pending: AtomicUsize::new(0),
+        cap: (number("MAX_BUFFER_MB", 32.0).unwrap_or(32.0) * 1048576.0) as usize,
+        spool,
+        spool_cap: (number("MAX_SPOOL_GB", 50.0).unwrap_or(50.0) * 1073741824.0) as u64,
     });
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -642,9 +791,10 @@ async fn main() {
         listener.unsubscribe(&http).await;
     }
     for _ in 0..80 {
-        if queue.pending.load(Ordering::SeqCst) == 0 {
+        if queue.len() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    queue.spill_all();
 }
