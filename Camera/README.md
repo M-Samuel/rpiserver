@@ -2,13 +2,16 @@
 
 Records a Tapo C310 IP camera 24/7 and sends Telegram alerts when the camera
 detects something, with a picture, a person check and a footage link. One Rust
-program in a Docker container (about 20 MB image, 10–40 MB of RAM, under 1% CPU
-on a Raspberry Pi 4 when nothing is happening).
+program in a Docker container (about 20 MB image). On a Raspberry Pi 4 it uses
+9–17 MB of RAM and about 1% of one core while only recording; a person check
+is a 2-second burst of one core and peaks around 60 MB.
 
 - **Recording:** pulls the camera's RTSP stream (H.264 video + G.711 audio) and
   stores it without transcoding. Each segment is built in RAM, then saved as a
   Matroska (`.mkv`) file to a local folder or an S3-compatible bucket.
 - **Retention:** segments older than `RETENTION_DAYS` are deleted.
+- **Outages:** if S3 is unreachable, segments wait in memory, then on the SSD,
+  and are uploaded when it is back.
 - **Alerts:** triggered by the camera's own detection, pushed over ONVIF. Each
   alert is one Telegram message with a picture taken from the stream and, with
   S3 storage, a download link for the footage.
@@ -19,8 +22,12 @@ on a Raspberry Pi 4 when nothing is happening).
 ## Files produced
 
 ```
-<CAMERA_DIR>/camera/<yyyy-mm-dd>/<yyyy-mm-dd-HH-mm-ss>.mkv
+<CAMERA_S3_PREFIX>/<yyyy-mm-dd>/<yyyy-mm-dd-HH-mm-ss>.mkv
 ```
+
+in the bucket with S3 storage, or under `CAMERA_DIR` with local storage.
+This installation uses the bucket `sm44-security-camera` and the folder
+`frontdoor`.
 
 Names use local time (UTC shifted by `UTC_OFFSET_HOURS`). A segment ends on the
 first keyframe after `SEGMENT_MINUTES`, so it can run a second or two over. At
@@ -34,15 +41,20 @@ and ffmpeg; browsers do not play them because of the G.711 audio.
    and create a username and password. This enables RTSP and ONVIF.
 2. Enable the detections you want in the Tapo app (motion, person, line
    crossing, ...). The recorder only relays what the camera detects.
-3. Create the recordings folder, owned by user 1000:
+3. Create the data folder, owned by user 1000. It holds the log and the
+   outage backlog, and the recordings themselves with local storage:
 
    ```bash
    mkdir -p /mnt/ssd/camera
    ```
 
-4. For alerts, create a Telegram bot with `@BotFather` (`/newbot`), send your
+4. Give the camera a fixed IP address with a DHCP reservation on the router
+   (see "Fixed IP address" below if the camera sits behind a Wi-Fi repeater).
+5. For alerts, create a Telegram bot with `@BotFather` (`/newbot`), send your
    new bot any message, and get your chat ID (for example from `@userinfobot`).
-5. Add the settings to the stack's `.env` (see `.env.example` at the repo root):
+6. For S3 storage, create a bucket and an access key with the policy listed
+   under "Storage".
+7. Add the settings to the stack's `.env` (see `.env.example` at the repo root):
 
    ```
    CAMERA_RTSP_URL=rtsp://192.168.100.217:554/stream1
@@ -50,16 +62,36 @@ and ffmpeg; browsers do not play them because of the G.711 audio.
    CAMERA_PASSWORD=...
    TELEGRAM_BOT_TOKEN=...
    TELEGRAM_CHAT_ID=...
+   CAMERA_STORAGE=s3
+   CAMERA_S3_BUCKET=...
+   CAMERA_S3_PREFIX=frontdoor
+   CAMERA_S3_ACCESS_KEY=...
+   CAMERA_S3_SECRET_KEY=...
    ```
 
-6. Start it:
+8. Build and start it from the repository root:
 
    ```bash
    docker compose up -d --build camera-recorder
    ```
 
-Check it with `docker logs camera-recorder`. Set `CAMERA_NOTIFY_TEST=1` for one
-start to receive a test alert with a picture.
+Check it by reading the log (`docker logs` shows nothing, see "Log"):
+
+```bash
+tail -f /mnt/ssd/camera/.logs/camera-recorder.log
+```
+
+Set `CAMERA_NOTIFY_TEST=1` for one start to receive a test alert with a
+picture.
+
+### Fixed IP address
+
+The recorder, the firewall rule and the event endpoint all refer to the camera
+by IP address, so reserve it on the router. Behind a Wi-Fi repeater the router
+does not see the camera's real hardware address (`54:af:97:...` here) but one
+made up by the repeater (`a6:a9:30:0c:8f:96` here): use the address shown in
+the router's device list for the camera's IP. The reservation stops matching
+if the repeater is replaced or the camera connects straight to the router.
 
 ## Settings
 
@@ -74,7 +106,7 @@ alerts also need the two Telegram values.
 | `CAMERA_RETENTION_DAYS` | `7` | Delete segments older than this; `0` keeps everything |
 | `CAMERA_UTC_OFFSET_HOURS` | `4` | Local time zone offset used in file names |
 | `CAMERA_STORAGE` | `local` | `local` or `s3` |
-| `CAMERA_DIR` | `/mnt/ssd/camera` | Host folder for `local` storage |
+| `CAMERA_DIR` | `/mnt/ssd/camera` | Host folder for the log (`.logs`), the outage backlog (`.pending`) and, with `local` storage, the recordings |
 | `CAMERA_S3_BUCKET`, `CAMERA_S3_ACCESS_KEY`, `CAMERA_S3_SECRET_KEY` | none | Required for `s3` storage |
 | `CAMERA_S3_PREFIX` | `camera` | Top folder for the footage, in the bucket or under `CAMERA_DIR`. The S3 policy must cover this folder |
 | `CAMERA_S3_REGION` | `us-east-1` | |
@@ -120,8 +152,8 @@ Event types the C310 advertises, and the name to use in `CAMERA_NOTIFY_EVENTS`:
 | `IsTPSmartEvent` | TP-Link smart event | not yet |
 
 On a detection the recorder sends one Telegram photo with a caption such as
-"Motion detected on the camera". The picture is the next keyframe of the
-stream (keyframes come every 2 seconds); the alert arrives roughly 5 seconds
+"Line crossing detected on the camera". The picture is the next keyframe of
+the stream (keyframes come every 2 seconds); the alert arrives 4–5 seconds
 after the event. If the stream is down, the alert is sent as text after 10
 seconds. The first time the camera sends an event type that is not in
 `CAMERA_NOTIFY_EVENTS`, the log says so.
@@ -148,8 +180,14 @@ object-detection model (YOLOX-nano, run with `tract`):
 
 Each check takes about 2 seconds of one core on a Pi 4 (the picture is checked
 whole and as two halves, so that distant people are large enough) and about
-30 MB of RAM. It runs only when the camera reports an event. On test frames
+30 MB of RAM. It runs only while the camera reports an event. The container
+is limited to one core: with half a core, alerts took about 11 seconds
+instead of 4–5. On test frames
 from this camera, people scored 0.54–0.85 and empty scenes 0.12 or less.
+
+With the defaults you get three kinds of alert: line crossing, tampering and
+person. Plain motion (laundry, trees) is checked and dropped silently; the log
+still shows the score of every alert sent.
 
 ### Footage link
 
@@ -160,10 +198,6 @@ link is in the alert straight away but the file only exists once that segment
 is finished and uploaded, up to a minute later. Links expire with the
 retention period, at most 7 days (an AWS limit).
 
-With the defaults you get three kinds of alert: line crossing, tampering and
-person. Plain motion (laundry, trees) is checked and dropped silently; the log
-still shows the score of every alert sent.
-
 ## How the camera delivers events (C310, firmware 1.3.16)
 
 These were found the hard way and explain the network setup:
@@ -171,12 +205,13 @@ These were found the hard way and explain the network setup:
 - **Push only.** The camera returns nothing when polled for events (ONVIF
   PullPoint). It only delivers them by POSTing to a URL we give it (ONVIF
   `Subscribe` with a consumer address). The recorder therefore listens on port
-  18999, published on the host's LAN address, and re-subscribes every 5
-  minutes, releasing the previous subscription.
+  18999, published on the host's LAN address. Subscriptions last 5 minutes;
+  the recorder replaces its own every 2 minutes and releases it on shutdown.
 - **The camera must be able to reach that port.** If a firewall silently drops
   the connection, the camera's whole event service freezes until the
   subscription expires. On this host: `ufw allow from 192.168.100.217 to
-  192.168.100.59 port 18999 proto tcp`.
+  192.168.100.59 port 18999 proto tcp`. (Docker-published ports bypass ufw,
+  so the rule only matters if the port is ever served without Docker.)
 - **Three subscriptions at most.** Further requests hang or are refused until
   one expires, so test tools must unsubscribe when done.
 - **No snapshots.** The camera has no snapshot URL, which is why the picture is
@@ -241,8 +276,20 @@ within the limit.
 - If the camera stream drops, the partial segment is saved and the recorder
   reconnects every 5 seconds.
 - On `docker stop`, the segment in progress is saved before exit.
-- Anyone on the LAN can reach port 18999 and could fake an event (which only
-  triggers an alert).
+- After a power cut or reboot, Docker restarts the container. The minute being
+  recorded and anything still waiting in memory are lost.
+- An alert that Telegram refuses or cannot receive is logged, not retried.
+- Download links in alerts sent before a change of `CAMERA_S3_PREFIX` stop
+  working if the footage is moved.
+- The S3 key and the other secrets are passed as environment variables, so
+  they are visible to anyone who can run `docker inspect` on the host.
+
+## Running cost (Amazon S3, us-east-1, from memory, not checked)
+
+About $2 a month at one segment a minute and 7 days of retention: roughly
+$1.75 for 76 GB of storage, $0.22 for upload requests and a few cents for
+listing. Uploading data and deleting are free; downloads are free up to
+100 GB a month.
 
 ## Code
 
