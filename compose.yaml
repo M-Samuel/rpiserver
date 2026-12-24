@@ -174,7 +174,8 @@ services:
       NOTIFY_EVENTS: ${CAMERA_NOTIFY_EVENTS:-IsPeople,IsLineCross,IsTamper}
       # Person check on the alert picture (runs on this machine, only when the camera reports an event)
       PERSON_DETECTION: ${CAMERA_PERSON_DETECTION:-1}
-      PERSON_THRESHOLD: ${CAMERA_PERSON_THRESHOLD:-0.35}
+      PERSON_THRESHOLD: ${CAMERA_PERSON_THRESHOLD:-0.25}
+      PERSON_RECHECK_SECONDS: ${CAMERA_PERSON_RECHECK_SECONDS:-2}   # how often to look again while an event lasts
       PERSON_TRIGGER_EVENTS: ${CAMERA_PERSON_TRIGGER_EVENTS:-IsMotion}   # checked for a person, silent otherwise
       PERSON_ONLY: ${CAMERA_PERSON_ONLY:-0}           # 1 = send alerts only when a person is in the picture
       NOTIFY_DEBUG: ${CAMERA_NOTIFY_DEBUG:-}           # set to 1 to log the raw content of every camera event

@@ -96,6 +96,7 @@ pub struct Listener {
     pub triggers: Vec<String>,
     pub cooldown: Duration,
     pub recheck: bool, // person detection is on: keep looking while an event stays active
+    pub recheck_every: Duration, // time between those looks
     pub debug: bool, // log the raw content of every event
     pub current: Mutex<Option<String>>, // address of our live subscription on the camera
 }
@@ -234,7 +235,7 @@ impl Listener {
                 // Silent look: for trigger-only events, and while any event
                 // lasts (the camera repeats "true"), so that a person arriving
                 // is noticed. Sends an alert only if a person has appeared.
-                if self.recheck && !last_check.is_some_and(|t| t.elapsed() < self.cooldown) {
+                if self.recheck && !last_check.is_some_and(|t| t.elapsed() < self.recheck_every) {
                     *last_check = Some(Instant::now());
                     detect.request(Request { caption, person_caption: person, recheck: true });
                 }

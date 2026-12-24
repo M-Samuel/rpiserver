@@ -703,7 +703,7 @@ async fn main() {
                     log("person detection on");
                     Some(Arc::new(detect::Person {
                         detector,
-                        threshold: number("PERSON_THRESHOLD", 0.35).unwrap_or(0.35) as f32,
+                        threshold: number("PERSON_THRESHOLD", 0.25).unwrap_or(0.25) as f32,
                         only: matches!(var("PERSON_ONLY").as_deref(), Some("1") | Some("true")),
                     }))
                 }
@@ -744,6 +744,9 @@ async fn main() {
                 Vec::new()
             },
             recheck: person.is_some(),
+            recheck_every: Duration::from_secs_f64(
+                number("PERSON_RECHECK_SECONDS", 2.0).unwrap_or(2.0).max(0.5),
+            ),
             debug: var("NOTIFY_DEBUG").is_some(),
             current: Mutex::new(None),
         });

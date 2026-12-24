@@ -119,7 +119,8 @@ alerts also need the two Telegram values.
 | `CAMERA_PERSON_TRIGGER_EVENTS` | `IsMotion` | Detections that send nothing themselves but have the picture checked for a person |
 | `CAMERA_NOTIFY_COOLDOWN_SECONDS` | `5` | Minimum time between alerts; the first is always immediate |
 | `CAMERA_PERSON_DETECTION` | `1` | Check alert pictures for a person; `0` turns it off |
-| `CAMERA_PERSON_THRESHOLD` | `0.35` | Minimum score (0–1) to call it a person |
+| `CAMERA_PERSON_THRESHOLD` | `0.25` | Minimum score (0–1) to call it a person; lower misses fewer people and raises more false alerts |
+| `CAMERA_PERSON_RECHECK_SECONDS` | `2` | While an event lasts, how often the picture is checked again for a person |
 | `CAMERA_PERSON_ONLY` | `0` | `1` sends alerts only when a person is in the picture |
 | `CAMERA_NOTIFY_DEBUG` | none | `1` logs the raw content of every camera event |
 | `CAMERA_NOTIFY_CALLBACK_URL` | `http://192.168.100.59:18999/hook` | Where the camera sends its events: this host's LAN address |
@@ -172,7 +173,9 @@ object-detection model (YOLOX-nano, run with `tract`):
   e.g. "Line crossing detected on the camera, person in view". There is never
   a second message for the same picture.
 - While any event stays active, the recorder looks again every
-  `CAMERA_NOTIFY_COOLDOWN_SECONDS` and alerts if a person has arrived since.
+  `CAMERA_PERSON_RECHECK_SECONDS` and alerts if a person has arrived since.
+  At 2 seconds that is every keyframe, which keeps one core busy while
+  motion lasts.
 - With `IsMotion` in `CAMERA_NOTIFY_EVENTS` instead, every motion alerts, and
   the caption becomes "Person detected" when a person is in the picture.
 - `CAMERA_PERSON_ONLY=1` drops alerts whose picture has no person.
