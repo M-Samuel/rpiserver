@@ -250,7 +250,8 @@ These were found the hard way and explain the network setup:
   the connection, the camera's whole event service freezes until the
   subscription expires. On this host: `ufw allow from 192.168.100.217 to
   192.168.100.59 port 18999 proto tcp`. (Docker-published ports bypass ufw,
-  so the rule only matters if the port is ever served without Docker.)
+  so the rule only matters if the port is ever served without Docker; it
+  names the camera's address at setup and would need updating after a move.)
 - **Three subscriptions at most.** Further requests hang or are refused until
   one expires, so test tools must unsubscribe when done.
 - **No snapshots.** The camera has no snapshot URL, which is why the picture is
@@ -294,7 +295,8 @@ wait in memory and the oldest are dropped beyond the limit.
 - Limits: 256 MB of memory with no swap on top, one CPU core, 64 processes.
 - The only writable path is the recordings folder on the SSD.
 - The event endpoint (port 18999) is published on the LAN address only and
-  accepts connections from the camera's IP address alone. Docker-published
+  accepts connections from the camera's current IP address alone (it follows
+  the camera when a scan finds it elsewhere). Docker-published
   ports bypass ufw, so this check is done by the program itself.
 
 ## Log
@@ -313,7 +315,14 @@ within the limit.
 ## Behaviour worth knowing
 
 - If the camera stream drops, the partial segment is saved and the recorder
-  reconnects every 5 seconds.
+  reconnects every 5 seconds. Clips of uneven length on S3 therefore mean the
+  stream is dropping: check the log for `stream error` lines.
+- After three failures in a row the recorder looks for the camera at another
+  address and follows it (see "Camera address"). It cannot help when two
+  devices share the camera's address: that shows as `Connection reset by
+  peer` and `Connection refused` every few seconds while ping stays fine.
+- Two minutes without steady video give one "Recording stopped" message; a
+  report goes out four times a day (see "Alerts").
 - On `docker stop`, the segment in progress is saved before exit.
 - After a power cut or reboot, Docker restarts the container. The minute being
   recorded and anything still waiting in memory are lost.
@@ -334,7 +343,7 @@ listing. Uploading data and deleting are free; downloads are free up to
 
 | File | Contents |
 |---|---|
-| `src/main.rs` | Settings, RTSP recording loop, storage (local / S3), retention |
+| `src/main.rs` | Settings, RTSP recording loop, camera scan, storage (local / S3), retention, recording watchdog and health report |
 | `src/mkv.rs` | Minimal Matroska writer (video + audio tracks, seek index) |
 | `src/detect.rs` | ONVIF event subscription and endpoint, Telegram, snapshot decoding, alert logic |
 | `src/person.rs` | Person check on a picture (YOLOX model run with tract) |
