@@ -73,6 +73,14 @@ pub struct Request {
     /// A follow-up look while an event is still active: only worth an alert
     /// if a person has appeared since the last picture.
     pub recheck: bool,
+    /// Tells requests apart, so that an alert's fallback timer only ever
+    /// takes its own request.
+    pub id: u64,
+}
+
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Shared between the event listener and the recorder.
@@ -86,6 +94,16 @@ impl Detect {
     /// Called by the recorder on each keyframe: is an alert waiting for a picture?
     pub fn take_request(&self) -> Option<Request> {
         self.request.lock().unwrap().take()
+    }
+
+    /// Takes the pending request only if it is still the one numbered `id`.
+    pub fn take_own(&self, id: u64) -> Option<Request> {
+        let mut slot = self.request.lock().unwrap();
+        if slot.as_ref().is_some_and(|pending| pending.id == id) {
+            slot.take()
+        } else {
+            None
+        }
     }
 
     /// Asks the recorder to handle this request with a picture of the next
@@ -262,7 +280,7 @@ impl Listener {
                 // is noticed. Sends an alert only if a person has appeared.
                 if self.recheck && !last_check.is_some_and(|t| t.elapsed() < self.recheck_every) {
                     *last_check = Some(Instant::now());
-                    detect.request(Request { caption, person_caption: person, recheck: true });
+                    detect.request(Request { caption, person_caption: person, recheck: true, id: next_id() });
                 }
                 continue;
             }
@@ -277,16 +295,21 @@ impl Listener {
                 if name == "IsMotion" { person } else { format!("{caption}, person in view") };
             // The recorder attaches a picture from the next keyframe; if the
             // stream is down and none comes, send the alert as plain text.
-            detect.request(Request { caption, person_caption, recheck: false });
+            let id = next_id();
+            detect.request(Request { caption, person_caption, recheck: false, id });
             let (detect, telegram, http) = (detect.clone(), telegram.clone(), http.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                if let Some(req) = detect.take_request() {
-                    if !req.recheck {
-                        let text = format!("{}\n{}", escape(&req.caption), telegram.stamp());
-                        if let Err(e) = telegram.message(&http, &text).await {
-                            log(format!("telegram alert failed: {e}"));
+                // Only this alert's own request: a newer alert may be waiting
+                // for its picture by now and must keep it.
+                if let Some(req) = detect.take_own(id) {
+                    let text = format!("{}\n{}", escape(&req.caption), telegram.stamp());
+                    match telegram.message(&http, &text).await {
+                        Ok(()) => {
+                            crate::count_alert();
+                            log(format!("alert sent without a picture (no video for 10 s): {}", req.caption))
                         }
+                        Err(e) => log(format!("telegram alert failed: {e}")),
                     }
                 }
             });

@@ -1013,6 +1013,7 @@ async fn main() {
                 caption: "Camera recorder started (test alert)".into(),
                 person_caption: "Camera recorder started (test alert), person in view".into(),
                 recheck: false,
+                id: 0,
             });
         }
         tokio::spawn(listener.clone().run(http.clone(), tg.clone(), detect.clone()));
