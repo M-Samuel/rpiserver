@@ -558,6 +558,16 @@ async fn uploader(cfg: Arc<Cfg>, queue: Arc<Queue>, http: reqwest::Client) {
                     }
                     None => {
                         queue.remove(&key);
+                        // The buffer may have filled during this upload and
+                        // written the same clip to disk: it is stored now, so
+                        // that copy must not be uploaded a second time.
+                        if let Some(copy) = queue.spool.as_ref().map(|dir| dir.join(&key)) {
+                            if std::fs::remove_file(&copy).is_ok() {
+                                if let Some(day) = copy.parent() {
+                                    let _ = std::fs::remove_dir(day); // only succeeds once empty
+                                }
+                            }
+                        }
                         log(format!("saved {key} ({} KB)", data.len() / 1024));
                         let mut h = HEALTH.lock().unwrap();
                         (h.clips, h.bytes) = (h.clips + 1, h.bytes + data.len() as u64);
