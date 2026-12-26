@@ -87,7 +87,8 @@ picture.
 ### Camera address
 
 `CAMERA_RTSP_URL` holds the address the camera had at setup. After three
-failed connections in a row the recorder looks for the camera on the same
+failures in a row (a refused connection, or a stream that drops within a
+minute) the recorder looks for the camera on the same
 /24 network: every device with the RTSP port open is asked for the stream
 with the camera's user name and password, and the one that accepts them is
 the camera. Recording and the event subscription move to that address, and

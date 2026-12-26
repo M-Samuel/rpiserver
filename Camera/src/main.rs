@@ -843,18 +843,21 @@ async fn main() {
         cfg.store.describe(&cfg.prefix),
         cfg.retention_days
     ));
-    // After three failed connections in a row the camera may have been given
-    // another address: look for it on the network, at most every two minutes.
+    // After three failed connections or early drops in a row the camera may
+    // have been given another address: look for it on the network, at most every two minutes.
     let scan = var("FIND_CAMERA").map_or(true, |v| v != "0");
     let mut failed = 0;
     let mut last_scan: Option<std::time::Instant> = None;
     loop {
         let mut connected = false;
+        let began = std::time::Instant::now();
         match record(&cfg, &queue, alerter.as_ref(), &mut term, &mut int, &mut connected).await {
             Ok(()) => break,
             Err(e) => log(format!("stream error, reconnecting in 5 s: {e}")),
         }
-        failed = if connected { 0 } else { failed + 1 };
+        // A stream that drops within a minute counts as a failure too, so a
+        // camera that keeps cutting out is also looked for elsewhere.
+        failed = if connected && began.elapsed() >= Duration::from_secs(60) { 0 } else { failed + 1 };
         if scan && failed >= 3 && last_scan.map_or(true, |t| t.elapsed() >= Duration::from_secs(120)) {
             last_scan = Some(std::time::Instant::now());
             let old = camera_host();
