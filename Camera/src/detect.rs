@@ -494,6 +494,22 @@ pub struct Alerter {
 /// `footage` is a download link for the recording that contains the event.
 pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, footage: Option<String>) {
     let when = a.telegram.stamp(); // the moment of the picture
+    // One picture is decoded and checked at a time: each check takes tens of
+    // megabytes and most of a CPU core, so overlapping checks slow each other
+    // down and pile up until the memory limit. A silent follow-up look is
+    // dropped while a check is running; a real alert waits its turn.
+    static CHECK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let turn = if req.recheck {
+        match CHECK.try_acquire() {
+            Ok(turn) => turn,
+            Err(_) => return,
+        }
+    } else {
+        match CHECK.acquire().await {
+            Ok(turn) => turn,
+            Err(_) => return,
+        }
+    };
     let person = a.person.clone();
     let work = tokio::task::spawn_blocking(move || -> Res<(Vec<u8>, Option<f32>)> {
         let (w, h, mut rgb) = decode(&h264.ok_or("no H.264 keyframe")?)?;
@@ -512,6 +528,7 @@ pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, fo
         Ok((jpeg, score))
     })
     .await;
+    drop(turn);
     let (picture, score) = match work {
         Ok(Ok((jpeg, score))) => (Some(jpeg), score),
         Ok(Err(e)) => {
