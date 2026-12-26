@@ -1060,6 +1060,7 @@ async fn main() {
     let scan = var("FIND_CAMERA").map_or(true, |v| v != "0");
     let mut failed = 0;
     let mut last_scan: Option<std::time::Instant> = None;
+    let mut quick = 2u32; // retries since a running stream dropped: 0 and 1 are fast
     loop {
         let mut connected = false;
         let wait;
@@ -1071,7 +1072,17 @@ async fn main() {
                 // are one-off glitches and every second of waiting is lost
                 // video. Anything else (camera unreachable, or a stream that
                 // died within seconds) waits 5 s so a dead camera is not hammered.
-                wait = if connected && began.elapsed() >= Duration::from_secs(10) { 0 } else { 5 };
+                // If that immediate try fails, one more follows after 1 s.
+                quick = match (connected, began.elapsed() >= Duration::from_secs(10)) {
+                    (true, true) => 0,
+                    (true, false) => 2,
+                    (false, _) => quick + 1,
+                };
+                wait = match quick {
+                    0 => 0,
+                    1 => 1,
+                    _ => 5,
+                };
                 log(format!(
                     "stream error, reconnecting {}: {e}",
                     if wait == 0 { "now".to_owned() } else { format!("in {wait} s") }
