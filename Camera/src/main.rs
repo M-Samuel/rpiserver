@@ -26,6 +26,50 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const SIGN_TTL: Duration = Duration::from_secs(3600);
 
+/// Address the camera answers at right now. Starts as the host of RTSP_URL
+/// and changes when a scan finds the camera elsewhere on the network.
+static CAMERA_HOST: Mutex<String> = Mutex::new(String::new());
+/// Wakes the event listener when the camera's address has changed.
+pub static CAMERA_MOVED: Notify = Notify::const_new();
+
+pub fn camera_host() -> String {
+    CAMERA_HOST.lock().unwrap().clone()
+}
+
+/// RTSP_URL with the camera's current address in place of the configured one.
+fn rtsp_url_at(cfg: &Cfg, host: &str) -> url::Url {
+    let mut u = cfg.rtsp_url.clone();
+    let _ = u.set_host(Some(host));
+    u
+}
+
+/// Looks for the camera on the /24 network of its last known address: every
+/// host with the RTSP port open is asked for the stream with the camera's
+/// own user name and password, and the first one that accepts them is it.
+async fn find_camera(cfg: &Cfg, skip: Option<std::net::Ipv4Addr>) -> Option<String> {
+    let last: std::net::Ipv4Addr = camera_host().parse().ok()?;
+    let port = cfg.rtsp_url.port().unwrap_or(554);
+    let net = last.octets();
+    let probes = (1..=254u8)
+        .map(|n| std::net::Ipv4Addr::new(net[0], net[1], net[2], n))
+        .filter(|ip| Some(*ip) != skip)
+        .map(|ip| async move {
+            let open = tokio::time::timeout(Duration::from_millis(700), tokio::net::TcpStream::connect((ip, port)));
+            matches!(open.await, Ok(Ok(_))).then_some(ip)
+        });
+    let open: Vec<_> = futures::future::join_all(probes).await.into_iter().flatten().collect();
+    for ip in open {
+        let options = SessionOptions::default()
+            .creds(cfg.creds.clone())
+            .user_agent("camera-recorder".to_owned());
+        let url = rtsp_url_at(cfg, &ip.to_string());
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(5), Session::describe(url, options)).await {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
 /// Log file on disk (LOG_FILE), kept within LOG_MAX_MB by rotating once:
 /// the full file becomes `<name>.1` and a new one is started.
 struct LogFile {
@@ -533,11 +577,13 @@ async fn record(
     alerter: Option<&Arc<detect::Alerter>>,
     term: &mut Signal,
     int: &mut Signal,
+    connected: &mut bool,
 ) -> Res<()> {
+    let host = camera_host();
     let options = SessionOptions::default()
         .creds(cfg.creds.clone())
         .user_agent("camera-recorder".to_owned());
-    let mut session = Session::describe(cfg.rtsp_url.clone(), options).await?;
+    let mut session = Session::describe(rtsp_url_at(cfg, &host), options).await?;
     let mut video = None;
     let mut audio = None;
     for (i, s) in session.streams().iter().enumerate() {
@@ -556,9 +602,10 @@ async fn record(
     }
     let mut session = session
         .play(PlayOptions::default().initial_timestamp(InitialTimestampPolicy::Permissive)).await?.demuxed()?;
+    *connected = true;
     log(format!(
         "recording {} ({}{})",
-        cfg.rtsp_url.host_str().unwrap_or("camera"),
+        host,
         session.streams()[video].encoding_name(),
         audio.map(|a| format!(" + {}", session.streams()[a].encoding_name())).unwrap_or_default()
     ));
@@ -676,6 +723,14 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // Start from the address found by the last scan, if any, else from RTSP_URL.
+    let address_file = PathBuf::from(var("ADDRESS_FILE").unwrap_or_else(|| "/recordings/.camera-address".into()));
+    let configured = cfg.rtsp_url.host_str().unwrap_or_default().to_owned();
+    let remembered = std::fs::read_to_string(&address_file)
+        .ok()
+        .and_then(|t| t.trim().parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.to_string());
+    *CAMERA_HOST.lock().unwrap() = remembered.unwrap_or(configured);
     // With S3 storage, segments that cannot be uploaded overflow from memory
     // to a folder on disk and are uploaded later.
     let spool = match &cfg.store {
@@ -732,9 +787,7 @@ async fn main() {
         let listener = Arc::new(detect::Listener {
             listen: var("NOTIFY_LISTEN").unwrap_or_else(|| "0.0.0.0:18999".into()),
             callback,
-            url: var("ONVIF_URL").unwrap_or_else(|| {
-                format!("http://{}:2020/onvif/service", cfg.rtsp_url.host_str().unwrap_or_default())
-            }),
+            url: var("ONVIF_URL"),
             user: creds.username.clone(),
             password: creds.password.clone(),
             events: var("NOTIFY_EVENTS")
@@ -790,10 +843,36 @@ async fn main() {
         cfg.store.describe(&cfg.prefix),
         cfg.retention_days
     ));
+    // After three failed connections in a row the camera may have been given
+    // another address: look for it on the network, at most every two minutes.
+    let scan = var("FIND_CAMERA").map_or(true, |v| v != "0");
+    let mut failed = 0;
+    let mut last_scan: Option<std::time::Instant> = None;
     loop {
-        match record(&cfg, &queue, alerter.as_ref(), &mut term, &mut int).await {
+        let mut connected = false;
+        match record(&cfg, &queue, alerter.as_ref(), &mut term, &mut int, &mut connected).await {
             Ok(()) => break,
             Err(e) => log(format!("stream error, reconnecting in 5 s: {e}")),
+        }
+        failed = if connected { 0 } else { failed + 1 };
+        if scan && failed >= 3 && last_scan.map_or(true, |t| t.elapsed() >= Duration::from_secs(120)) {
+            last_scan = Some(std::time::Instant::now());
+            let old = camera_host();
+            if let Ok(ip) = old.parse::<std::net::Ipv4Addr>() {
+                let o = ip.octets();
+                log(format!("camera not answering at {old}, looking for it on {}.{}.{}.0/24", o[0], o[1], o[2]));
+                match find_camera(&cfg, Some(ip)).await {
+                    Some(new) => {
+                        log(format!("camera found at {new} (was {old}), recording from there"));
+                        let _ = std::fs::write(&address_file, &new);
+                        *CAMERA_HOST.lock().unwrap() = new;
+                        CAMERA_MOVED.notify_one();
+                        failed = 0;
+                        continue;
+                    }
+                    None => log("camera not found at another address, still trying the known one"),
+                }
+            }
         }
         tokio::select! {
             _ = term.recv() => break,

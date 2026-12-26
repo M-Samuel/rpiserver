@@ -155,6 +155,7 @@ services:
       SEGMENT_MINUTES: ${CAMERA_SEGMENT_MINUTES:-1}
       RETENTION_DAYS: ${CAMERA_RETENTION_DAYS:-7}
       UTC_OFFSET_HOURS: ${CAMERA_UTC_OFFSET_HOURS:-4}   # local time zone, used in file names
+      FIND_CAMERA: ${CAMERA_FIND:-1}
       STORAGE: ${CAMERA_STORAGE:-local}
       S3_BUCKET: ${CAMERA_S3_BUCKET:-}
       S3_PREFIX: ${CAMERA_S3_PREFIX:-camera}        # top folder for the footage (S3 and local)

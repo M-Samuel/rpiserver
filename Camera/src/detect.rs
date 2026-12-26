@@ -100,7 +100,7 @@ impl Detect {
 }
 
 pub struct Listener {
-    pub url: String,
+    pub url: Option<String>, // ONVIF_URL when set; otherwise built from the camera's current address
     pub listen: String,   // address our notification endpoint binds to
     pub callback: String, // URL of that endpoint as the camera reaches it
     pub user: String,
@@ -121,6 +121,16 @@ fn escape(s: &str) -> String {
 }
 
 impl Listener {
+    /// The camera's ONVIF address; follows the camera when its address changes.
+    fn onvif(&self) -> String {
+        self.url.clone().unwrap_or_else(|| format!("http://{}:2020/onvif/service", crate::camera_host()))
+    }
+
+    /// The only address allowed to post events, when it is a plain IP.
+    fn camera_ip(&self) -> Option<std::net::IpAddr> {
+        url::Url::parse(&self.onvif()).ok().and_then(|u| u.host_str().and_then(|h| h.parse().ok()))
+    }
+
     async fn soap(&self, http: &reqwest::Client, url: &str, to: bool, body: &str) -> Res<String> {
         let t = OffsetDateTime::now_utc();
         let created = format!(
@@ -193,7 +203,7 @@ impl Listener {
             ),
             escape(&self.callback)
         );
-        let r = self.soap(http, &self.url, false, &body).await?;
+        let r = self.soap(http, &self.onvif(), false, &body).await?;
         r.split("Address>")
             .nth(1)
             .and_then(|s| s.split('<').next())
@@ -306,13 +316,10 @@ impl Listener {
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         // Only the camera may post events: anything else on the LAN is refused.
-        let camera = url::Url::parse(&self.url)
-            .ok()
-            .and_then(|u| u.host_str().and_then(|h| h.parse::<std::net::IpAddr>().ok()));
-        if camera.is_none() {
+        if self.camera_ip().is_none() {
             log("camera address is not an IP: the event endpoint accepts any sender");
         }
-        tokio::spawn(serve(listener, tx, camera));
+        tokio::spawn(serve(listener, tx, self.clone()));
         log(format!("alerts on, camera will push events to {}", self.callback));
         let mut last_alert = None;
         let mut last_check = None;
@@ -323,14 +330,25 @@ impl Listener {
                 Err(e) => {
                     active.retain(|n| n.starts_with("seen:"));
                     log(format!("event subscription failed, retrying in 30 s: {e}"));
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                        _ = crate::CAMERA_MOVED.notified() => {}
+                    }
                     continue;
                 }
             };
             *self.current.lock().unwrap() = Some(addr);
             // Subscriptions expire on the camera after 5 minutes; replace ours every 2.
             let until = tokio::time::Instant::now() + Duration::from_secs(120);
-            while let Ok(Some(xml)) = tokio::time::timeout_at(until, rx.recv()).await {
+            loop {
+                let xml = tokio::select! {
+                    r = tokio::time::timeout_at(until, rx.recv()) => match r {
+                        Ok(Some(xml)) => xml,
+                        _ => break,
+                    },
+                    // The camera has a new address: subscribe again there now.
+                    _ = crate::CAMERA_MOVED.notified() => break,
+                };
                 self.on_event(&http, &telegram, &detect, &mut last_alert, &mut last_check, &mut active, &xml)
                     .await;
             }
@@ -344,7 +362,7 @@ impl Listener {
 async fn serve(
     listener: TcpListener,
     tx: mpsc::UnboundedSender<String>,
-    camera: Option<std::net::IpAddr>,
+    owner: Arc<Listener>,
 ) {
     // A few connections at a time is plenty for one camera.
     let slots = Arc::new(tokio::sync::Semaphore::new(8));
@@ -355,7 +373,7 @@ async fn serve(
             continue;
         };
         let from = peer.ip().to_canonical();
-        if camera.is_some_and(|c| c != from) {
+        if owner.camera_ip().is_some_and(|c| c != from) {
             if refused.len() < 32 && refused.insert(from) {
                 log(format!("refused a connection to the event endpoint from {from}"));
             }

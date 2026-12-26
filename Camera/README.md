@@ -48,8 +48,8 @@ and ffmpeg; browsers do not play them because of the G.711 audio.
    mkdir -p /mnt/ssd/camera
    ```
 
-4. Give the camera a fixed IP address with a DHCP reservation on the router
-   (see "Fixed IP address" below if the camera sits behind a Wi-Fi repeater).
+4. Nothing to do for the camera's address: if the router moves the camera,
+   the recorder finds it again (see "Camera address" below).
 5. For alerts, create a Telegram bot with `@BotFather` (`/newbot`), send your
    new bot any message, and get your chat ID (for example from `@userinfobot`).
 6. For S3 storage, create a bucket and an access key with the policy listed
@@ -84,14 +84,24 @@ tail -f /mnt/ssd/camera/.logs/camera-recorder.log
 Set `CAMERA_NOTIFY_TEST=1` for one start to receive a test alert with a
 picture.
 
-### Fixed IP address
+### Camera address
 
-The recorder, the firewall rule and the event endpoint all refer to the camera
-by IP address, so reserve it on the router. Behind a Wi-Fi repeater the router
-does not see the camera's real hardware address (`54:af:97:...` here) but one
-made up by the repeater (`a6:a9:30:0c:8f:96` here): use the address shown in
-the router's device list for the camera's IP. The reservation stops matching
-if the repeater is replaced or the camera connects straight to the router.
+`CAMERA_RTSP_URL` holds the address the camera had at setup. After three
+failed connections in a row the recorder looks for the camera on the same
+/24 network: every device with the RTSP port open is asked for the stream
+with the camera's user name and password, and the one that accepts them is
+the camera. Recording and the event subscription move to that address, and
+it is kept in `<CAMERA_DIR>/.camera-address` for the next start. The log
+says `camera found at <new> (was <old>)`. A scan runs at most every two
+minutes; `CAMERA_FIND=0` turns it off.
+
+Do not reserve an address on the router for a camera behind a Wi-Fi
+repeater. The router sees the repeater's made-up hardware address
+(`a6:a9:30:0c:8f:96` here) instead of the camera's (`54:af:97:1f:4d:8e`),
+and the repeater uses the same one for itself: a reservation gave both the
+same IP, and the repeater then answered in the camera's place every few
+seconds (clips of random length, `Connection reset by peer` in the log).
+A reservation is safe only when the camera connects straight to the router.
 
 ## Settings
 
@@ -101,6 +111,7 @@ alerts also need the two Telegram values.
 | `.env` variable | Default | Meaning |
 |---|---|---|
 | `CAMERA_RTSP_URL` | required | `rtsp://<camera>:554/stream1` (`stream2` is the 640×360 stream) |
+| `CAMERA_FIND` | `1` | Look for the camera on the network when it stops answering at its address |
 | `CAMERA_USER`, `CAMERA_PASSWORD` | required | Camera account from the Tapo app |
 | `CAMERA_SEGMENT_MINUTES` | `1` | Segment length |
 | `CAMERA_RETENTION_DAYS` | `7` | Delete segments older than this; `0` keeps everything |
