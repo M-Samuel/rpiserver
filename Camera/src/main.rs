@@ -1062,11 +1062,20 @@ async fn main() {
     let mut last_scan: Option<std::time::Instant> = None;
     loop {
         let mut connected = false;
+        let wait;
         let began = std::time::Instant::now();
         match record(&cfg, &queue, alerter.as_ref(), &mut term, &mut int, &mut connected).await {
             Ok(()) => break,
             Err(e) => {
-                log(format!("stream error, reconnecting in 5 s: {e}"));
+                // A stream that was running is reconnected at once: most drops
+                // are one-off glitches and every second of waiting is lost
+                // video. Anything else (camera unreachable, or a stream that
+                // died within seconds) waits 5 s so a dead camera is not hammered.
+                wait = if connected && began.elapsed() >= Duration::from_secs(10) { 0 } else { 5 };
+                log(format!(
+                    "stream error, reconnecting {}: {e}",
+                    if wait == 0 { "now".to_owned() } else { format!("in {wait} s") }
+                ));
                 let mut h = HEALTH.lock().unwrap();
                 if h.streaming_since.take().is_some() {
                     h.drops += 1;
@@ -1104,7 +1113,7 @@ async fn main() {
         tokio::select! {
             _ = term.recv() => break,
             _ = int.recv() => break,
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
         }
     }
     // Give the last segment a chance to be stored before the container is killed.

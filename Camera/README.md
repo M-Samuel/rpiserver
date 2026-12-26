@@ -315,7 +315,8 @@ within the limit.
 ## Behaviour worth knowing
 
 - If the camera stream drops, the partial segment is saved and the recorder
-  reconnects every 5 seconds. Clips of uneven length on S3 therefore mean the
+  reconnects at once (1-3 s of video lost); if that fails, or the stream had
+  run for less than 10 seconds, it retries every 5 seconds. Clips of uneven length on S3 therefore mean the
   stream is dropping: check the log for `stream error` lines.
 - After three failures in a row the recorder looks for the camera at another
   address and follows it (see "Camera address"). It cannot help when two
