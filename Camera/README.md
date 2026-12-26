@@ -113,6 +113,8 @@ alerts also need the two Telegram values.
 |---|---|---|
 | `CAMERA_RTSP_URL` | required | `rtsp://<camera>:554/stream1` (`stream2` is the 640×360 stream) |
 | `CAMERA_FIND` | `1` | Look for the camera on the network when it stops answering at its address |
+| `CAMERA_DOWN_ALERT_SECONDS` | `120` | Telegram message after this long without steady video, and one when it is back. `0` = off |
+| `CAMERA_REPORT_HOURS` | `0,6,12,18` | Local hours of the health report. Empty = none |
 | `CAMERA_USER`, `CAMERA_PASSWORD` | required | Camera account from the Tapo app |
 | `CAMERA_SEGMENT_MINUTES` | `1` | Segment length |
 | `CAMERA_RETENTION_DAYS` | `7` | Delete segments older than this; `0` keeps everything |
@@ -215,6 +217,25 @@ who has the link, without an AWS login, while the bucket stays private. The
 link is in the alert straight away but the file only exists once that segment
 is finished and uploaded, up to a minute later. Links expire with the
 retention period, at most 7 days (an AWS limit).
+
+### Recording stopped / back
+
+Short drops heal by themselves and stay silent. One message, "Recording
+stopped", goes out when there has been no steady video for
+`CAMERA_DOWN_ALERT_SECONDS` (a camera that reconnects but drops again within
+a minute counts as not steady). One message, "Recording is back", follows
+once the stream has run for 5 minutes without a break, with how long the
+trouble lasted. A camera that keeps cutting out for hours therefore gives two
+messages in all. If Telegram cannot be reached the message is retried until
+it goes through.
+
+### Health report
+
+At each hour in `CAMERA_REPORT_HOURS` a report covers the time since the
+previous one: recording state, clips saved and their size, stream drops and
+how long video was missing, alerts sent, clips waiting to be uploaded, and
+the camera's current address. A normal period shows about 60 clips an hour,
+a handful of drops and a few seconds missing.
 
 ## How the camera delivers events (C310, firmware 1.3.16)
 

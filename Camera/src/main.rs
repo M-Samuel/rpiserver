@@ -26,6 +26,177 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const SIGN_TTL: Duration = Duration::from_secs(3600);
 
+/// What the recorder knows about its own health: used for the "recording
+/// stopped / is back" messages and for the periodic report.
+struct Health {
+    streaming_since: Option<std::time::Instant>, // start of the running stream
+    trouble: Option<(std::time::Instant, String)>, // first drop not yet followed by steady video
+    told: bool,          // the "recording stopped" message was sent for this trouble
+    last_error: String,
+    gap_from: Option<std::time::Instant>, // video missing since
+    // Counters since the last report.
+    clips: u64,
+    bytes: u64,
+    drops: u64,
+    missing: Duration,
+    alerts: u64,
+}
+
+static HEALTH: Mutex<Health> = Mutex::new(Health {
+    streaming_since: None,
+    trouble: None,
+    told: false,
+    last_error: String::new(),
+    gap_from: None,
+    clips: 0,
+    bytes: 0,
+    drops: 0,
+    missing: Duration::ZERO,
+    alerts: 0,
+});
+
+pub fn count_alert() {
+    HEALTH.lock().unwrap().alerts += 1;
+}
+
+fn span(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s} s"),
+        60..=3599 => format!("{} min {} s", s / 60, s % 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Sends one message when recording has really stopped and one when it is
+/// back. A drop that heals by itself stays silent: the message goes out only
+/// after `down_after` without steady video, and "back" only after `steady`
+/// of uninterrupted stream, so a camera that flaps gives two messages in all.
+async fn watchdog(tg: Arc<detect::Telegram>, http: reqwest::Client, down_after: Duration, steady: Duration) {
+    let mut complained = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (text, back) = {
+            let h = HEALTH.lock().unwrap();
+            let Some((since, stamp)) = &h.trouble else { continue };
+            let age = h.streaming_since.map(|t| t.elapsed());
+            if age.is_some_and(|a| a >= steady) {
+                if !h.told {
+                    drop(h);
+                    HEALTH.lock().unwrap().trouble = None;
+                    continue;
+                }
+                let lasted = h.streaming_since.map_or(Duration::ZERO, |t| t.duration_since(*since));
+                (
+                    format!(
+                        "✅ <b>Recording is back</b>\nSteady video again for {}. It was down or unstable for {} (since {stamp}).\n{}",
+                        span(steady),
+                        span(lasted),
+                        tg.stamp()
+                    ),
+                    true,
+                )
+            } else if !h.told && since.elapsed() >= down_after && age.map_or(true, |a| a < Duration::from_secs(60)) {
+                (
+                    format!(
+                        "⚠️ <b>Recording stopped</b>\nNo steady video from the camera since {stamp}.\nLast error: {}\nOne more message will follow when it is back.\n{}",
+                        escape(&h.last_error),
+                        tg.stamp()
+                    ),
+                    false,
+                )
+            } else {
+                continue;
+            }
+        };
+        match tg.message(&http, &text).await {
+            Ok(()) => {
+                complained = false;
+                let mut h = HEALTH.lock().unwrap();
+                if back {
+                    h.trouble = None;
+                    h.told = false;
+                    log("recording is steady again, message sent");
+                } else {
+                    h.told = true;
+                    log("recording stopped for too long, message sent");
+                }
+            }
+            Err(e) if !complained => {
+                complained = true;
+                log(format!("could not send the recording status message, will keep trying: {e}"));
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Sends a short health report at the given local hours.
+async fn reporter(tg: Arc<detect::Telegram>, http: reqwest::Client, queue: Arc<Queue>, hours: Vec<u8>, now: bool) {
+    let clock = |t: OffsetDateTime| format!("{:02}:{:02}", t.hour(), t.minute());
+    let local = |tg: &detect::Telegram| OffsetDateTime::now_utc() + time::Duration::seconds((tg.utc_offset_hours * 3600.0) as i64);
+    let mut from = clock(local(&tg));
+    let mut first = now;
+    loop {
+        if first {
+            first = false;
+            tokio::time::sleep(Duration::from_secs(45)).await;
+        } else {
+            let t = local(&tg);
+            let day = (t.hour() as u64) * 3600 + (t.minute() as u64) * 60 + t.second() as u64;
+            let wait = hours
+                .iter()
+                .map(|h| *h as u64 * 3600)
+                .find(|s| *s > day)
+                .unwrap_or(hours[0] as u64 * 3600 + 86400)
+                - day;
+            tokio::time::sleep(Duration::from_secs(wait + 1)).await;
+        }
+        let to = clock(local(&tg));
+        let text = {
+            let mut h = HEALTH.lock().unwrap();
+            let missing = h.missing + h.gap_from.map_or(Duration::ZERO, |t| t.elapsed());
+            let state = match (&h.trouble, h.streaming_since) {
+                (None, Some(_)) => "OK ✅".to_owned(),
+                (Some((_, stamp)), _) if h.told => format!("NOT recording ⚠️ since {stamp}"),
+                (Some((_, stamp)), _) => format!("unsteady since {stamp}"),
+                (None, None) => "reconnecting".to_owned(),
+            };
+            let waiting = queue.len() + queue.spool.as_deref().map_or(0, |d| spooled(d).len());
+            let text = format!(
+                "📊 <b>Camera report</b> · {from} → {to}\nRecording: {state}\nClips saved: {} ({:.1} GB)\nStream drops: {} · video missing {}\nAlerts sent: {}\nWaiting to upload: {waiting}\nCamera address: {}\n{}",
+                h.clips,
+                h.bytes as f64 / 1e9,
+                h.drops,
+                span(missing),
+                h.alerts,
+                camera_host(),
+                tg.stamp()
+            );
+            (h.clips, h.bytes, h.drops, h.alerts, h.missing) = (0, 0, 0, 0, Duration::ZERO);
+            if h.gap_from.is_some() {
+                h.gap_from = Some(std::time::Instant::now());
+            }
+            text
+        };
+        for attempt in 0..3 {
+            match tg.message(&http, &text).await {
+                Ok(()) => {
+                    log("report sent");
+                    break;
+                }
+                Err(e) if attempt == 2 => log(format!("report not sent: {e}")),
+                Err(_) => tokio::time::sleep(Duration::from_secs(60)).await,
+            }
+        }
+        from = to;
+    }
+}
+
 /// Address the camera answers at right now. Starts as the host of RTSP_URL
 /// and changes when a scan finds the camera elsewhere on the network.
 static CAMERA_HOST: Mutex<String> = Mutex::new(String::new());
@@ -382,10 +553,14 @@ async fn uploader(cfg: Arc<Cfg>, queue: Arc<Queue>, http: reqwest::Client) {
                             let _ = std::fs::remove_dir(day); // only succeeds once empty
                         }
                         log(format!("saved {key} from disk ({} KB)", data.len() / 1024));
+                        let mut h = HEALTH.lock().unwrap();
+                        (h.clips, h.bytes) = (h.clips + 1, h.bytes + data.len() as u64);
                     }
                     None => {
                         queue.remove(&key);
                         log(format!("saved {key} ({} KB)", data.len() / 1024));
+                        let mut h = HEALTH.lock().unwrap();
+                        (h.clips, h.bytes) = (h.clips + 1, h.bytes + data.len() as u64);
                     }
                 }
             }
@@ -603,6 +778,13 @@ async fn record(
     let mut session = session
         .play(PlayOptions::default().initial_timestamp(InitialTimestampPolicy::Permissive)).await?.demuxed()?;
     *connected = true;
+    {
+        let mut h = HEALTH.lock().unwrap();
+        h.streaming_since = Some(std::time::Instant::now());
+        if let Some(t) = h.gap_from.take() {
+            h.missing += t.elapsed();
+        }
+    }
     log(format!(
         "recording {} ({}{})",
         host,
@@ -843,6 +1025,36 @@ async fn main() {
         cfg.store.describe(&cfg.prefix),
         cfg.retention_days
     ));
+    if let Some(tg) = &cfg.telegram {
+        // The camera not answering at start-up is trouble from the first second.
+        {
+            let mut h = HEALTH.lock().unwrap();
+            h.trouble = Some((std::time::Instant::now(), tg.stamp()));
+            h.gap_from = Some(std::time::Instant::now());
+            h.last_error = "no connection to the camera yet".into();
+        }
+        let down_after = number("DOWN_ALERT_SECONDS", 120.0).unwrap_or(120.0);
+        if down_after > 0.0 {
+            let steady = number("STEADY_SECONDS", 300.0).unwrap_or(300.0).max(1.0);
+            tokio::spawn(watchdog(
+                tg.clone(),
+                http.clone(),
+                Duration::from_secs_f64(down_after),
+                Duration::from_secs_f64(steady),
+            ));
+        }
+        let mut hours: Vec<u8> = var("REPORT_HOURS")
+            .unwrap_or_else(|| "0,6,12,18".into())
+            .split(',')
+            .filter_map(|h| h.trim().parse().ok())
+            .filter(|h| *h < 24)
+            .collect();
+        hours.sort();
+        hours.dedup();
+        if !hours.is_empty() {
+            tokio::spawn(reporter(tg.clone(), http.clone(), queue.clone(), hours, var("REPORT_TEST").is_some()));
+        }
+    }
     // After three failed connections or early drops in a row the camera may
     // have been given another address: look for it on the network, at most every two minutes.
     let scan = var("FIND_CAMERA").map_or(true, |v| v != "0");
@@ -853,7 +1065,19 @@ async fn main() {
         let began = std::time::Instant::now();
         match record(&cfg, &queue, alerter.as_ref(), &mut term, &mut int, &mut connected).await {
             Ok(()) => break,
-            Err(e) => log(format!("stream error, reconnecting in 5 s: {e}")),
+            Err(e) => {
+                log(format!("stream error, reconnecting in 5 s: {e}"));
+                let mut h = HEALTH.lock().unwrap();
+                if h.streaming_since.take().is_some() {
+                    h.drops += 1;
+                }
+                h.gap_from.get_or_insert_with(std::time::Instant::now);
+                h.last_error = e.to_string().lines().next().unwrap_or_default().chars().take(140).collect();
+                if h.trouble.is_none() {
+                    let stamp = cfg.telegram.as_ref().map(|t| t.stamp()).unwrap_or_default();
+                    h.trouble = Some((std::time::Instant::now(), stamp));
+                }
+            }
         }
         // A stream that drops within a minute counts as a failure too, so a
         // camera that keeps cutting out is also looked for elsewhere.

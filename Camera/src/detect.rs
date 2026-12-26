@@ -554,7 +554,10 @@ pub async fn send_alert(a: Arc<Alerter>, req: Request, h264: Option<Vec<u8>>, fo
         None => a.telegram.message(&a.http, &text).await,
     };
     match sent {
-        Ok(()) => log(format!("alert sent: {caption}{note}")),
+        Ok(()) => {
+            crate::count_alert();
+            log(format!("alert sent: {caption}{note}"))
+        }
         Err(e) => log(format!("telegram alert failed: {e}")),
     }
 }
